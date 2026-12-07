@@ -1,6 +1,6 @@
 [package]
 name = "simd-yenc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 description = "Fast yEnc decoding, encoding and CRC-32 with SIMD kernels for x86-64 (SSE2 to AVX-512 VBMI2) and arm64 (NEON)"
