@@ -108,8 +108,8 @@ pub fn decode_incremental(
 /// Encodes `src` as yEnc body lines of `line_size` characters separated by CRLF.
 ///
 /// Output has no `=ybegin`/`=yend` headers and no trailing CRLF. Picks the fastest SIMD
-/// encoder kernel for the CPU at run time (for `line_size >= 64` on arm64 and `>= 16` on
-/// x86-64; shorter lines use scalar code).
+/// encoder kernel for the CPU at run time (`line_size >= 64` on arm64, `>= 16` on x86-64;
+/// shorter lines and short inputs use scalar code).
 pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
     let mut out = Vec::new();
     encode_into(src, line_size, &mut out);
@@ -119,9 +119,9 @@ pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
 /// Appends the yEnc body encoding of `src` (lines of `line_size` characters separated by
 /// CRLF, no headers and no trailing CRLF) to `dst`.
 ///
-/// Picks the fastest SIMD encoder kernel for the CPU at run time (for `line_size >= 64` on
-/// arm64 and `>= 16` on x86-64; shorter lines use scalar code) and writes directly into
-/// `dst`'s spare capacity without zero-filling or growing a buffer that already fits the
+/// Picks the fastest SIMD encoder kernel for the CPU at run time (`line_size >= 64` on arm64,
+/// `>= 16` on x86-64; shorter lines and short inputs use scalar code) and writes directly
+/// into `dst`'s spare capacity without zero-filling or growing a buffer that already fits the
 /// encoded output.
 pub fn encode_into(src: &[u8], line_size: u16, dst: &mut Vec<u8>) {
     encode::encode_into(encode::best(), src, line_size, dst);

@@ -227,12 +227,36 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
     }
 });
 
-struct Avx2Tables {
-    shuf_expand: Box<[Shuf32]>,
-    expand_mergemix: [ExpandEntry32; 33],
-}
+/// 32-byte aligned merge-mask + add-mix table for the AVX2 0/1-escape fast path.
+/// Indexed by `mask.leading_zeros()` (`32` when `mask == 0`, else `31 - bit`).
+static AVX2_MERGEMIX: [ExpandEntry32; 33] = {
+    let mut table = [ExpandEntry32 {
+        mask: [0; 32],
+        mix: [0; 32],
+    }; 33];
+    let mut i = 0usize;
+    while i < 33 {
+        let n = if i == 32 { 32 } else { 31 - i };
+        let mut j = 0usize;
+        while j < 32 {
+            table[i].mask[j] = if n >= j { -1i8 } else { 0i8 };
+            table[i].mix[j] = if n == j {
+                b'='
+            } else if n + 1 == j {
+                42 + 64
+            } else {
+                42
+            };
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+};
 
-static AVX2_TABLES: LazyLock<Avx2Tables> = LazyLock::new(|| {
+/// 2 MiB AVX2 16-byte expansion table, initialized lazily on first use of the dense path
+/// (`>= 2` escapes in a 32-byte half) so sparse-only callers never allocate it.
+static AVX2_SHUF_EXPAND: LazyLock<Box<[Shuf32]>> = LazyLock::new(|| {
     let mut shuf_expand = vec![Shuf32([0; 32]); 65536].into_boxed_slice();
     for (i, entry) in shuf_expand.iter_mut().enumerate() {
         let mut k = i;
@@ -250,28 +274,7 @@ static AVX2_TABLES: LazyLock<Avx2Tables> = LazyLock::new(|| {
             p += 1;
         }
     }
-    let mut expand_mergemix = [ExpandEntry32 {
-        mask: [0; 32],
-        mix: [0; 32],
-    }; 33];
-    // Indexed by `mask.leading_zeros()` (`32` when `mask == 0`, else `31 - bit`).
-    for (i, entry) in expand_mergemix.iter_mut().enumerate() {
-        let n = if i == 32 { 32 } else { 31 - i };
-        for j in 0..32usize {
-            entry.mask[j] = if n >= j { -1i8 } else { 0i8 };
-            entry.mix[j] = if n == j {
-                b'='
-            } else if n + 1 == j {
-                42 + 64
-            } else {
-                42
-            };
-        }
-    }
-    Avx2Tables {
-        shuf_expand,
-        expand_mergemix,
-    }
+    shuf_expand
 });
 
 /// Writes `EOL_LAST_CHAR[byte]` to `p` and returns the advanced pointer (by 3 or 4 bytes).
@@ -826,7 +829,7 @@ unsafe fn encode_avx2(
         return (0, 0);
     }
 
-    let tables = &*AVX2_TABLES;
+    let mut shuf_expand: Option<&[Shuf32]> = None;
     let line_size_i = line_size.cast_signed();
     let line_size_offset = -line_size_i + 1;
     let mut col = (*col_offset).cast_signed() + line_size_offset;
@@ -896,10 +899,11 @@ unsafe fn encode_avx2(
                 let dup2_a = _mm256_permute2x128_si256::<0x11>(data_a, data_a);
                 let dup2_b = _mm256_permute2x128_si256::<0x11>(data_b, data_b);
 
-                let shuf1_a = _mm256_load_si256(tables.shuf_expand[m1].0.as_ptr().cast());
-                let shuf2_a = _mm256_load_si256(tables.shuf_expand[m2].0.as_ptr().cast());
-                let shuf1_b = _mm256_load_si256(tables.shuf_expand[m3].0.as_ptr().cast());
-                let shuf2_b = _mm256_load_si256(tables.shuf_expand[m4].0.as_ptr().cast());
+                let shuf_tbl = *shuf_expand.get_or_insert_with(|| &AVX2_SHUF_EXPAND);
+                let shuf1_a = _mm256_load_si256(shuf_tbl[m1].0.as_ptr().cast());
+                let shuf2_a = _mm256_load_si256(shuf_tbl[m2].0.as_ptr().cast());
+                let shuf1_b = _mm256_load_si256(shuf_tbl[m3].0.as_ptr().cast());
+                let shuf2_b = _mm256_load_si256(shuf_tbl[m4].0.as_ptr().cast());
 
                 let data1_a =
                     _mm256_blendv_epi8(_mm256_shuffle_epi8(dup1_a, shuf1_a), v_eq, shuf1_a);
@@ -950,8 +954,8 @@ unsafe fn encode_avx2(
                 let mut bit_index_a = mask_a.leading_zeros() as usize;
                 let mut bit_index_b = mask_b.leading_zeros() as usize;
 
-                let entry_a = &tables.expand_mergemix[bit_index_a];
-                let entry_b = &tables.expand_mergemix[bit_index_b];
+                let entry_a = &AVX2_MERGEMIX[bit_index_a];
+                let entry_b = &AVX2_MERGEMIX[bit_index_b];
                 let merge_a = _mm256_load_si256(entry_a.mask.as_ptr().cast());
                 let merge_b = _mm256_load_si256(entry_b.mask.as_ptr().cast());
 

@@ -11,6 +11,10 @@ use crate::scalar;
 /// Minimum line size handled by the SIMD driver; shorter lines use [`scalar::encode_into`].
 const MIN_SIMD_LINE: usize = 12;
 
+/// Minimum input length any SIMD encoder kernel can process; shorter inputs use
+/// [`scalar::encode_into`] directly without reserving SIMD overhang.
+const MIN_SIMD_LEN: usize = 64;
+
 /// Extra writable bytes kept past the worst-case encoded output so SIMD kernels and the
 /// scalar tail can issue overlapping 4/16/32-byte stores without bounds checks.
 const STORE_OVERHANG: usize = 64;
@@ -365,7 +369,7 @@ pub(crate) fn encode_into(
         scalar::encode_into(src, line_size, dst);
         return;
     };
-    if width < MIN_SIMD_LINE {
+    if width < MIN_SIMD_LINE || src.len() < MIN_SIMD_LEN {
         scalar::encode_into(src, line_size, dst);
         return;
     }
