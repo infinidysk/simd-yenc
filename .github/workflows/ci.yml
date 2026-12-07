@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # The kernels of this runner's CPU (NEON on arm64, up to AVX-512 VBMI2 on x86_64).
+      # `--nocapture` prints the kernels that were tested.
+      - run: cargo test --locked -- --nocapture
+
+  # Targets without a SIMD kernel use the scalar decoder and `crc32fast`.
+  scalar:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: rustup toolchain install && rustup target add i686-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets --target riscv64gc-unknown-linux-gnu -- -D warnings
+      - run: cargo clippy --locked --all-targets --target i686-unknown-linux-gnu -- -D warnings
+      - run: cargo test --locked --target i686-unknown-linux-gnu
+
+  msrv:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the version in `rust-version`
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          # Overrides `rust-toolchain.toml`, so rust-cache and Cargo use this toolchain only.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo publish --locked --dry-run
+
+  # Runs the tests on older and newer Intel CPU models in Intel SDE. Each model must pick
+  # the kernel it is paired with, and every kernel it supports must match the reference.
+  cpu-models:
+    runs-on: ubuntu-26.04
+    env:
+      SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+      SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --release --locked --lib --no-run
+      - name: Download Intel SDE
+        run: |
+          curl -fsSL --retry 3 -A 'Mozilla/5.0' -o sde.tar.xz "$SDE_URL"
+          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c -
+          mkdir sde && tar -xf sde.tar.xz -C sde --strip-components=1
+          # SDE attaches to the test process with ptrace.
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+      - name: Run the tests on each CPU model
+        run: |
+          # Cargo reports the test binary: its place under `target` depends on the Cargo version.
+          bin=$(cargo test --release --locked --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            | head -1)
+          # The path inside the container, where this directory is `/work`.
+          bin=${bin#"$PWD/"}
+          test -x "$bin"
+          failed=0
+          # The runner's glibc needs x86-64-v3, so it does not start on the older models.
+          # The `ubuntu:26.04` image has the baseline glibc.
+          docker pull -q ubuntu:26.04
+          # Pentium 4 Prescott, Merom, Nehalem, Saltwell (Bonnell), Silvermont, Goldmont,
+          # Tremont, Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
+          # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
+          # Merom has SSSE3 without `popcnt`. Tremont takes the look-ahead SSSE3 kernel.
+          for pair in p4p:sse2 mrm:ssse3 nhm:ssse3-popcnt slt:sse2 slm:sse2 \
+            glm:ssse3-popcnt tnt:ssse3-popcnt-ahead \
+            snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
+            cpu=${pair%%:*}
+            echo "::group::$cpu (expects ${pair##*:})"
+            # `--init`: SDE fails to set up its signals when it is process 1.
+            docker run --rm --init --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
+              -e "YENC_EXPECT_KERNEL=${pair##*:}" ubuntu:26.04 \
+              sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
