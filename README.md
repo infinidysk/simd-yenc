@@ -42,17 +42,25 @@ fn decode_article(body: &[u8]) -> (Vec<u8>, u32) {
 
 ## Kernels
 
-simd-yenc picks the kernel at run time, on first use.
+simd-yenc picks the kernels at run time, on first use.
 
-| CPU | Decode kernel | CRC-32 |
-|---|---|---|
-| x86-64 with AVX-512 VBMI2 (Ice Lake, Zen 4 and newer) | `vbmi2` | `crc32fast` (`VPCLMULQDQ`) |
-| x86-64 with AVX2 | `avx2` | rapidyenc's `PCLMULQDQ` fold loop, or `crc32fast` where it measured faster |
-| x86-64 with AVX | `avx` | as above |
-| x86-64 with SSSE3 | `ssse3-popcnt`, `ssse3`, or `ssse3-popcnt-ahead` on Tremont | as above |
-| x86-64 with a slow byte shuffle (Bonnell, Saltwell, Silvermont) | `sse2` | as above |
-| arm64 | `neon` | `crc32fast` (`PMULL`), or one chain of `crc32x` on cores without `PMULL` |
-| other targets | scalar | `crc32fast` |
+| CPU | Decode kernel |
+|---|---|
+| x86-64 with AVX-512 VBMI2 (Ice Lake, Zen 4 and newer) | `vbmi2` |
+| x86-64 with AVX2 | `avx2` |
+| x86-64 with AVX | `avx` |
+| x86-64 with SSSE3 | `ssse3-popcnt`, `ssse3` without `popcnt`, or `ssse3-popcnt-ahead` on Tremont |
+| x86-64 without SSSE3, or with a slow byte shuffle (Bonnell, Saltwell, Silvermont, AMD Bobcat) | `sse2` |
+| arm64 | `neon` |
+| other targets | scalar |
+
+| CPU | CRC-32 |
+|---|---|
+| x86-64 with `VPCLMULQDQ` | `crc32fast` |
+| x86-64 with `PCLMULQDQ` | rapidyenc's fold loop, or `crc32fast` on the CPUs where it measured faster (Skylake to Cascade Lake, Tremont) |
+| arm64 with `PMULL` | `crc32fast` |
+| arm64 with `crc` and without `PMULL` | one chain of `crc32x` instructions |
+| other CPUs and targets | `crc32fast` |
 
 ## Benchmarks
 
@@ -73,7 +81,7 @@ Speed in MB/s (10<sup>6</sup> bytes per second) on one core. Each row runs rapid
 | Twice the escape rate | 10,915 | 16,500 | **1.51×** |
 | 4 KiB articles, each one different | 8,811 | 14,803 | **1.68×** |
 | Every line starts with a stuffed dot | 9,683 | 22,299 | **2.30×** |
-| CRC-32, 128 KiB chunks | 11,970 | 101,446 | **8.47×** |
+| CRC-32, 128 KiB chunks | 11,970 | 101,446 | **8.48×** |
 | CRC-32, 64 KiB chunks | 11,956 | 100,569 | **8.41×** |
 | CRC-32, 1 KiB chunks | 11,828 | 44,623 | **3.77×** |
 | CRC-32, 32-byte chunks | 9,056 | 9,870 | **1.09×** |
@@ -104,7 +112,7 @@ On the same laptop with the Speculative Store Bypass Disable (SSBD) mitigation o
 
 - The tests compare every decode call of every kernel the CPU supports with the scalar decoder, on fixed cases and on generated inputs (proptest): the output, the consumed count and the carried state.
 - Digests of the fixed cases were recorded while each call was also compared with rapidyenc, so the tests keep rapidyenc's results as the reference.
-- CI runs the tests on x86-64 Linux, arm64 Linux, macOS and a target without SIMD, and on 14 Intel CPU models from Pentium 4 to Sapphire Rapids in [Intel SDE](https://www.intel.com/content/www/us/en/developer/articles/tool/software-development-emulator.html). Each model must pick its expected kernel.
+- CI runs the tests on x86-64 Linux, arm64 Linux, macOS, Windows and a target without SIMD, and on 14 Intel CPU models from Pentium 4 to Sapphire Rapids in [Intel SDE](https://www.intel.com/content/www/us/en/developer/articles/tool/software-development-emulator.html). Each model must pick its expected kernel.
 - `unsafe` is limited to the SIMD intrinsics and the writes into the spare capacity of the output `Vec`. Every `unsafe` block states why it is sound.
 
 ## Minimum Rust version

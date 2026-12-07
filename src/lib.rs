@@ -70,9 +70,11 @@ pub fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderState) -
 pub enum DecodeEnd {
     /// Input exhausted (or `dst` spare capacity filled) without an end sequence.
     None,
-    /// `\r\n=y` found; input was consumed through the `y`.
+    /// A line starts with `=y` (or with `.=y`, the dot being stuffed); input was consumed
+    /// through the `y`. The body start counts as a line start.
     Control,
-    /// `\r\n.\r\n` found; input was consumed through the final `\n`.
+    /// A line is a single `.`, the NNTP terminator; input was consumed through its `\n`.
+    /// The body start counts as a line start.
     Article,
 }
 

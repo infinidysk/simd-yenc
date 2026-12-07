@@ -42,7 +42,8 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The toolchain in `rust-toolchain.toml`.
+      - run: rustup toolchain install --profile minimal
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
