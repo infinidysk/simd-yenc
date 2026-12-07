@@ -124,15 +124,20 @@ jobs:
           # Pentium 4 Prescott, Merom, Nehalem, Saltwell (Bonnell), Silvermont, Goldmont,
           # Tremont, Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
           # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
-          # Merom has SSSE3 without `popcnt`. Tremont takes the look-ahead SSSE3 kernel.
-          for pair in p4p:sse2 mrm:ssse3 nhm:ssse3-popcnt slt:sse2 slm:sse2 \
-            glm:ssse3-popcnt tnt:ssse3-popcnt-ahead \
-            snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
-            cpu=${pair%%:*}
-            echo "::group::$cpu (expects ${pair##*:})"
+          # Merom has SSSE3 without `popcnt`. Tremont takes the look-ahead SSSE3 decode kernel
+          # and the regular `ssse3-popcnt` encode kernel.
+          for triple in \
+            p4p:sse2:sse2 mrm:ssse3:ssse3 nhm:ssse3-popcnt:ssse3-popcnt \
+            slt:sse2:sse2 slm:sse2:sse2 glm:ssse3-popcnt:ssse3-popcnt \
+            tnt:ssse3-popcnt-ahead:ssse3-popcnt \
+            snb:avx:avx ivb:avx:avx hsw:avx2:avx2 adl:avx2:avx2 skx:avx2:avx2 \
+            icl:vbmi2:vbmi2 spr:vbmi2:vbmi2; do
+            IFS=: read -r cpu expect_decode expect_encode <<< "$triple"
+            echo "::group::$cpu (expects decode=$expect_decode, encode=$expect_encode)"
             # `--init`: SDE fails to set up its signals when it is process 1.
             docker run --rm --init --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
-              -e "YENC_EXPECT_KERNEL=${pair##*:}" ubuntu:26.04 \
+              -e "YENC_EXPECT_KERNEL=$expect_decode" \
+              -e "YENC_EXPECT_ENCODE_KERNEL=$expect_encode" ubuntu:26.04 \
               sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
             echo "::endgroup::"
           done

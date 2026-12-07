@@ -5,7 +5,9 @@
 //!   on other targets. It reads a dot-stuffed NNTP article body and stops at the `=yend`
 //!   line or the NNTP terminator.
 //! - [`decode`] is a scalar decoder for any chunk of yEnc data, with or without dot-stuffing.
-//! - [`encode`] is a scalar encoder for yEnc body lines.
+//! - [`encode`] and [`encode_into`] encode data as yEnc body lines with the fastest SIMD
+//!   kernel for the CPU (AVX-512 VBMI2, AVX2, AVX, SSSE3 or SSE2 on x86-64, NEON on arm64,
+//!   and scalar code on other targets).
 //! - [`crc32`] picks a CRC-32 implementation for the CPU at run time.
 //!
 //! ```
@@ -24,12 +26,13 @@
 //! assert_eq!(crc32(0, &out), crc32(0, data));
 //! ```
 //!
-//! The decoder is a Rust port of the algorithm of
-//! [rapidyenc](https://github.com/animetosho/rapidyenc) (public domain / CC0), which removes
-//! `=`, CR and LF inside the vector. It gives the same output, consumed counts and carried
-//! state as rapidyenc on every input the tests in `parity.rs` cover, except one escaped-CR
-//! case at a 64-byte alignment boundary where rapidyenc's AVX2 path drops the byte and this
-//! decoder keeps it (see `plain_decode_ignores_chunk_address`).
+//! The decoder and encoder are Rust ports of the algorithms of
+//! [rapidyenc](https://github.com/animetosho/rapidyenc) (public domain / CC0), which remove
+//! `=`, CR and LF inside the vector on decode and expand escape sequences inside the vector
+//! on encode. They give the same output, consumed counts and carried state as rapidyenc on
+//! every input the tests in `parity.rs` cover, except one escaped-CR case in decode at a
+//! 64-byte alignment boundary where rapidyenc's AVX2 path drops the byte and this decoder
+//! keeps it (see `plain_decode_ignores_chunk_address`).
 #![allow(unsafe_code)] // SIMD intrinsics and writes into spare `Vec` capacity.
 
 mod block;
@@ -37,6 +40,11 @@ mod block;
 mod crc_chain;
 #[cfg(target_arch = "x86_64")]
 mod crc_fold;
+mod encode;
+#[cfg(target_arch = "aarch64")]
+mod encode_neon;
+#[cfg(target_arch = "x86_64")]
+mod encode_x86;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
@@ -99,9 +107,24 @@ pub fn decode_incremental(
 
 /// Encodes `src` as yEnc body lines of `line_size` characters separated by CRLF.
 ///
-/// Output has no `=ybegin`/`=yend` headers and no trailing CRLF. The encoder is scalar.
+/// Output has no `=ybegin`/`=yend` headers and no trailing CRLF. Picks the fastest SIMD
+/// encoder kernel for the CPU at run time (`line_size >= 64` on arm64, `>= 16` on x86-64;
+/// shorter lines and short inputs use scalar code).
 pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
-    scalar::encode(src, line_size)
+    let mut out = Vec::new();
+    encode_into(src, line_size, &mut out);
+    out
+}
+
+/// Appends the yEnc body encoding of `src` (lines of `line_size` characters separated by
+/// CRLF, no headers and no trailing CRLF) to `dst`.
+///
+/// Picks the fastest SIMD encoder kernel for the CPU at run time (`line_size >= 64` on arm64,
+/// `>= 16` on x86-64; shorter lines and short inputs use scalar code) and writes directly
+/// into `dst`'s spare capacity without zero-filling or growing a buffer that already fits the
+/// encoded output.
+pub fn encode_into(src: &[u8], line_size: u16, dst: &mut Vec<u8>) {
+    encode::encode_into(encode::best(), src, line_size, dst);
 }
 
 /// Continues a standard CRC-32 (IEEE, as used by yEnc and PAR2) over `data`.

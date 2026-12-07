@@ -132,10 +132,12 @@ pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderS
     if carried_cr_only { 0 } else { written }
 }
 
-/// Encodes `src` as yEnc lines of `line_size` characters separated by CRLF.
-pub(crate) fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
+/// Encodes `src` as yEnc lines of `line_size` characters separated by CRLF, appending to `out`.
+pub(crate) fn encode_into(src: &[u8], line_size: u16, out: &mut Vec<u8>) {
     let width = usize::from(line_size);
-    let mut out = Vec::with_capacity(src.len() + src.len() / 32 + 2);
+    if out.capacity() - out.len() < src.len() {
+        out.reserve(src.len() + src.len() / 32 + 2);
+    }
     let mut column = 0;
     for (index, &byte) in src.iter().enumerate() {
         if column != 0 && column >= width {
@@ -155,5 +157,12 @@ pub(crate) fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
             column += 1;
         }
     }
+}
+
+/// Encodes `src` as yEnc lines of `line_size` characters separated by CRLF.
+#[cfg(test)]
+pub(crate) fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(src, line_size, &mut out);
     out
 }

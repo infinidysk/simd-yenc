@@ -38,22 +38,23 @@ fn decode_article(payload: &[u8]) -> (Vec<u8>, u32) {
 |---|---|
 | `decode_incremental` | Decodes a dot-stuffed NNTP article body with the fastest SIMD kernel for the CPU. Stops at a `=y` control line or the NNTP terminator. |
 | `decode` | Decodes any chunk of yEnc data, with or without dot-stuffing. Scalar. |
-| `encode` | Encodes data as yEnc body lines. Scalar. |
+| `encode` | Encodes data as yEnc body lines with the fastest SIMD kernel for the CPU (`line_size >= 64` on arm64, `>= 16` on x86-64; shorter lines and short inputs use scalar code). |
+| `encode_into` | Appends yEnc body lines to an existing `Vec<u8>` with the fastest SIMD kernel for the CPU (scalar for shorter lines and short inputs), writing directly into spare capacity without growing a buffer that already fits. |
 | `crc32` | Continues a standard CRC-32 (IEEE, as yEnc and PAR2 use it) with the fastest implementation for the CPU. |
 
 ## Kernels
 
 simd-yenc picks the kernels at run time, on first use.
 
-| CPU | Decode kernel |
-|---|---|
-| x86-64 with AVX-512 VBMI2 (Ice Lake, Zen 4 and newer) | `vbmi2` |
-| x86-64 with AVX2 | `avx2` |
-| x86-64 with AVX | `avx` |
-| x86-64 with SSSE3 | `ssse3-popcnt`, `ssse3` without `popcnt`, or `ssse3-popcnt-ahead` on Tremont |
-| x86-64 without SSSE3, or with a slow byte shuffle (Bonnell, Saltwell, Silvermont, AMD Bobcat) | `sse2` |
-| arm64 | `neon` |
-| other targets | scalar |
+| CPU | Decode kernel | Encode kernel |
+|---|---|---|
+| x86-64 with AVX-512 VBMI2 (Ice Lake, Zen 4 and newer) | `vbmi2` | `vbmi2` |
+| x86-64 with AVX2 | `avx2` | `avx2` |
+| x86-64 with AVX | `avx` | `avx` |
+| x86-64 with SSSE3 | `ssse3-popcnt`, `ssse3` without `popcnt`, or `ssse3-popcnt-ahead` on Tremont | `ssse3-popcnt`, or `ssse3` without `popcnt` |
+| x86-64 without SSSE3, or with a slow byte shuffle (Bonnell, Saltwell, Silvermont, AMD Bobcat) | `sse2` | `sse2` |
+| arm64 | `neon` | `neon` |
+| other targets | scalar | scalar |
 
 | CPU | CRC-32 |
 |---|---|
@@ -122,7 +123,7 @@ Rust 1.94. Raising it is a minor version change while simd-yenc is below 1.0.
 
 ## Credits
 
-The decoder algorithm and the x86 CRC-32 fold loop come from [rapidyenc](https://github.com/animetosho/rapidyenc) by animetosho, released into the public domain (CC0). simd-yenc started as the yEnc crate of [infinidysk](https://github.com/infinidysk/infinidysk).
+The decoder and encoder algorithms and the x86 CRC-32 fold loop come from [rapidyenc](https://github.com/animetosho/rapidyenc) by animetosho, released into the public domain (CC0). simd-yenc started as the yEnc crate of [infinidysk](https://github.com/infinidysk/infinidysk).
 
 ## License
 
