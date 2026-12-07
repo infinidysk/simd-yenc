@@ -104,7 +104,7 @@ pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderS
     // boundary; this decoder keeps it at every address (`plain_decode_ignores_chunk_address`).
     let carried_cr_only = raw && state.0 == ESC && (src == b"\r" || src == b"\r\n");
     let mut phase = match state.0 {
-        ESC => ESC,
+        ESC | LINE_EQ => ESC,
         LINE | CR if raw => state.0,
         _ => DATA,
     };
