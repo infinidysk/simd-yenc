@@ -6,7 +6,7 @@
 //! it, so they keep its results as the reference.
 
 use crate::block::{self, Supported};
-use crate::{DecodeEnd, DecoderState};
+use crate::{DecodeEnd, DecoderState, encode, scalar};
 
 /// `SplitMix64`: deterministic test data without a dependency.
 struct Rng(u64);
@@ -560,23 +560,106 @@ fn every_kernel_matches_rapidyenc() {
 fn encode_matches_rapidyenc() {
     // Half the bytes need an escape always, or at the edge of a line.
     const WIRE: &[u8] = b"\0\r\n=. \t";
-    let mut rng = Rng(0x1966);
-    let mut digest = 0;
-    for width in [1, 2, 3, 4, 63, 64, 127, 128, 129, 255, 256, 1000, u16::MAX] {
-        for len in [0, 1, 2, 3, 127, 128, 129, 300, 5000] {
-            let data: Vec<u8> = (0..len)
-                .map(|_| {
-                    if rng.below(2) == 0 {
-                        WIRE[rng.below(WIRE.len())].wrapping_sub(42)
-                    } else {
-                        rng.byte()
+    let available = encode::available();
+    let names: Vec<_> = available.iter().map(|&(name, _)| name).collect();
+    println!("yEnc encode kernels on this CPU, best first: {names:?}");
+    assert!(
+        encode::best() == available.first().map(|&(_, kernel)| kernel),
+        "encode::best() disagreed with encode::available().first()"
+    );
+    let kernels = available
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        let mut rng = Rng(0x1966);
+        let mut digest = 0;
+        for width in [1, 2, 3, 4, 63, 64, 127, 128, 129, 255, 256, 1000, u16::MAX] {
+            for len in [0, 1, 2, 3, 127, 128, 129, 300, 5000] {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        if rng.below(2) == 0 {
+                            WIRE[rng.below(WIRE.len())].wrapping_sub(42)
+                        } else {
+                            rng.byte()
+                        }
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                encode::encode_into(kernel, &data, width, &mut out);
+                let expected = scalar::encode(&data, width);
+                assert_eq!(
+                    out, expected,
+                    "encode kernel {name} mismatch at width={width} len={len}"
+                );
+                fold(&mut digest, &out);
+            }
+        }
+        assert_eq!(digest, ENCODE_GOLDEN, "encode kernel {name}");
+    }
+}
+
+#[test]
+fn every_encode_kernel_handles_edge_cases() {
+    const CRITICAL: &[u8] = &[
+        0u8.wrapping_sub(42),
+        b'\r'.wrapping_sub(42),
+        b'\n'.wrapping_sub(42),
+        b'='.wrapping_sub(42),
+        b'.'.wrapping_sub(42),
+        b' '.wrapping_sub(42),
+        b'\t'.wrapping_sub(42),
+        0,
+    ];
+    let kernels = encode::available()
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        // Adversarial uniform inputs (no escapes, all escapes, all spaces, all dots) across
+        // widths and capacities (including tight buffers that force geometric chunking and growth).
+        for &byte in CRITICAL {
+            for width in [12u16, 16, 32, 63, 64, 65, 128, 255] {
+                for len in [0, 1, 63, 64, 65, 127, 128, 129, 257, 1025, 4097] {
+                    let data = vec![byte; len];
+                    let expected = scalar::encode(&data, width);
+                    for cap in [0, len, len + len / 32 + 64, len * 2 + 256] {
+                        let mut out = Vec::with_capacity(cap + 16);
+                        out.extend_from_slice(b"PREFIX:");
+                        encode::encode_into(kernel, &data, width, &mut out);
+                        assert_eq!(
+                            &out[..7],
+                            b"PREFIX:",
+                            "{name} clobbered prefix width={width} len={len}"
+                        );
+                        assert_eq!(
+                            &out[7..],
+                            expected.as_slice(),
+                            "{name} mismatch byte={byte:#x} width={width} len={len} cap={cap}"
+                        );
                     }
-                })
-                .collect();
-            fold(&mut digest, &crate::encode(&data, width));
+                }
+            }
+        }
+        // Exhaustive short-to-medium lengths with mixed escape density (hits every tail,
+        // rewind, 0/1-escape, and >=2-escape branch across line boundaries).
+        let mut rng = Rng(0x2026_1207);
+        for width in [12u16, 16, 31, 64, 128] {
+            for len in 0..=320 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        if rng.below(4) == 0 {
+                            CRITICAL[rng.below(CRITICAL.len())]
+                        } else {
+                            rng.byte()
+                        }
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                encode::encode_into(kernel, &data, width, &mut out);
+                let expected = scalar::encode(&data, width);
+                assert_eq!(out, expected, "{name} mismatch width={width} len={len}");
+            }
         }
     }
-    assert_eq!(digest, ENCODE_GOLDEN);
 }
 
 /// An empty call changes nothing, whatever state it carries in: it consumes nothing, finds
@@ -744,6 +827,32 @@ proptest::proptest! {
             let mut calls = schedule.iter().copied().cycle();
             let mut run = Run::new(name, kernel);
             run.stream(&wire, &mut || calls.next().expect("a nonempty schedule repeats"));
+        }
+    }
+
+    #[test]
+    fn generated_encodes_match_reference(
+        data in proptest::collection::vec(proptest::prop_oneof![
+            3 => proptest::arbitrary::any::<u8>(),
+            1 => proptest::sample::select(vec![
+                0u8.wrapping_sub(42),
+                b'\r'.wrapping_sub(42),
+                b'\n'.wrapping_sub(42),
+                b'='.wrapping_sub(42),
+                b'.'.wrapping_sub(42),
+                b' '.wrapping_sub(42),
+                b'\t'.wrapping_sub(42),
+            ]),
+        ], 0..4097),
+        width in 1u16..=300,
+        extra_cap in 0usize..=1024,
+    ) {
+        let expected = scalar::encode(&data, width);
+        let kernels = encode::available().into_iter().map(|(name, kernel)| (name, Some(kernel)));
+        for (name, kernel) in kernels.chain([("scalar", None)]) {
+            let mut out = Vec::with_capacity(extra_cap);
+            encode::encode_into(kernel, &data, width, &mut out);
+            assert_eq!(out, expected, "encode kernel {name} width={width} len={}", data.len());
         }
     }
 }

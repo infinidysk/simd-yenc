@@ -1,0 +1,365 @@
+//! Shared SIMD yEnc encoder driver, lookup tables and CPU dispatch.
+//!
+//! Each architecture kernel encodes whole vector chunks into spare `Vec` capacity and hands
+//! the remaining tail to [`encode_scalar_tail`]. Output matches rapidyenc byte for byte.
+
+#[cfg(not(target_arch = "aarch64"))]
+use std::sync::LazyLock;
+
+use crate::scalar;
+
+/// Minimum line size handled by the SIMD driver; shorter lines use [`scalar::encode_into`].
+const MIN_SIMD_LINE: usize = 12;
+
+/// Extra writable bytes kept past the worst-case encoded output so SIMD kernels and the
+/// scalar tail can issue overlapping 4/16/32-byte stores without bounds checks.
+const STORE_OVERHANG: usize = 64;
+
+/// Minimum input bytes worth dispatching per chunk before growing `dst`.
+const MIN_CHUNK_IN: usize = 512;
+
+/// Lookup table for mid-line bytes: `0` when the byte must be escaped (`\0`, `\n`, `\r`,
+/// `=`), otherwise the encoded wire byte `(byte + 42) & 0xff`.
+pub(crate) const ESCAPE_LUT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0u8;
+    loop {
+        let wire = i.wrapping_add(42);
+        table[i as usize] = if matches!(wire, 0 | b'\r' | b'\n' | b'=') {
+            0
+        } else {
+            wire
+        };
+        if i == u8::MAX {
+            break;
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Lookup table for line-edge bytes: `[b'=', wire + 64]` when the byte must be escaped at
+/// line start (`\0`, `\t`, `\n`, `\r`, `' '`, `'.'`, `'='`), otherwise `[0, 0]`.
+pub(crate) const ESCAPED_LUT: [[u8; 2]; 256] = {
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0u8;
+    loop {
+        let wire = i.wrapping_add(42);
+        if matches!(wire, 0 | b'\t' | b'\n' | b'\r' | b' ' | b'.' | b'=') {
+            table[i as usize] = [b'=', wire.wrapping_add(64)];
+        }
+        if i == u8::MAX {
+            break;
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Encodes a prefix of `src` into `dst`, advancing `*col`. Returns `(consumed, written)`.
+///
+/// SAFETY: `src` is readable for `len` bytes, `dst` is writable for
+/// `max_encoded_len(len, line_size)` bytes, `line_size >= MIN_SIMD_LINE`, and the CPU
+/// supports this kernel.
+type EncodeFn = unsafe fn(usize, &mut usize, *const u8, usize, *mut u8) -> (usize, usize);
+
+/// An encoder kernel for one CPU feature level.
+pub(crate) struct Kernel {
+    pub(crate) encode: EncodeFn,
+}
+
+/// An encoder kernel this CPU supports. Only [`available`] constructs one after checking CPU
+/// features, so safe code cannot run a kernel the CPU lacks.
+#[derive(Clone, Copy)]
+pub(crate) struct Supported(&'static Kernel);
+
+#[cfg(test)]
+impl PartialEq for Supported {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+#[cfg(test)]
+impl Eq for Supported {}
+
+/// The encoder kernels this CPU supports, best first.
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code) // Called by parity tests on aarch64; `best` returns NEON directly.
+)]
+pub(crate) fn available() -> Vec<(&'static str, Supported)> {
+    #[cfg(target_arch = "x86_64")]
+    let found = {
+        use std::arch::is_x86_feature_detected as has;
+        let fast_shuffle = has!("ssse3") && !crate::x86::slow_shuffle();
+        let kernels = [
+            (
+                "vbmi2",
+                has!("avx2")
+                    && has!("popcnt")
+                    && has!("bmi1")
+                    && has!("bmi2")
+                    && has!("lzcnt")
+                    && has!("avx512f")
+                    && has!("avx512bw")
+                    && has!("avx512vl")
+                    && has!("avx512vbmi2"),
+                &crate::encode_x86::VBMI2,
+            ),
+            (
+                "avx2",
+                has!("avx2") && has!("popcnt") && has!("bmi1") && has!("lzcnt"),
+                &crate::encode_x86::AVX2,
+            ),
+            (
+                "avx",
+                has!("avx") && has!("ssse3") && has!("popcnt"),
+                &crate::encode_x86::AVX,
+            ),
+            (
+                "ssse3-popcnt",
+                fast_shuffle && has!("popcnt"),
+                &crate::encode_x86::SSSE3_POPCNT,
+            ),
+            ("ssse3", fast_shuffle, &crate::encode_x86::SSSE3),
+            // Every `x86_64` CPU has SSE2.
+            ("sse2", true, &crate::encode_x86::SSE2),
+        ];
+        kernels
+            .into_iter()
+            .filter(|kernel| kernel.1)
+            .map(|(name, _, kernel)| (name, Supported(kernel)))
+            .collect()
+    };
+    #[cfg(target_arch = "aarch64")]
+    // NEON is part of the aarch64 base architecture.
+    let found = vec![("neon", Supported(&crate::encode_neon::NEON))];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let found = Vec::new();
+    found
+}
+
+/// The encoder kernel [`encode_into`] uses, or `None` for the scalar encoder.
+#[inline]
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(clippy::unnecessary_wraps) // Non-aarch64 targets return `None` when no SIMD kernel is available.
+)]
+pub(crate) fn best() -> Option<Supported> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is part of the aarch64 base architecture, so no runtime dispatch is needed.
+        Some(Supported(&crate::encode_neon::NEON))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        static BEST: LazyLock<Option<Supported>> =
+            LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
+        *BEST
+    }
+}
+
+/// Upper bound on writable bytes needed to encode `len` bytes with `line_size >= MIN_SIMD_LINE`,
+/// including SIMD store overhang and an optional leading CRLF when resuming at end of line.
+#[inline]
+const fn max_encoded_len(len: usize, line_size: usize) -> usize {
+    let escaped = len.saturating_mul(2);
+    let breaks = escaped / line_size + 1;
+    escaped
+        .saturating_add(breaks.saturating_mul(2))
+        .saturating_add(STORE_OVERHANG)
+}
+
+/// Largest input chunk `n` such that `max_encoded_len(n, line_size) <= spare`, for
+/// `line_size >= MIN_SIMD_LINE`.
+#[inline]
+const fn max_input_for_spare(spare: usize, line_size: usize) -> usize {
+    let Some(avail) = spare.checked_sub(STORE_OVERHANG + 2) else {
+        return 0;
+    };
+    let num = (avail as u128) * (line_size as u128);
+    let den = (line_size as u128) * 2 + 4;
+    let fit = num / den;
+    if fit > usize::MAX as u128 {
+        usize::MAX
+    } else {
+        // `fit <= usize::MAX` was checked above.
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            fit as usize
+        }
+    }
+}
+
+/// Encodes `src` into `dst` starting at `*col`, for `line_size >= MIN_SIMD_LINE`.
+/// Returns the number of bytes written.
+///
+/// SAFETY: `dst` must be writable for at least `max_encoded_len(src.len(), line_size)` bytes.
+unsafe fn encode_scalar_tail(line_size: usize, col: &mut usize, src: &[u8], dst: *mut u8) -> usize {
+    let mut p = dst;
+    let mut i = 0;
+    let mut c_col = *col;
+    if c_col == 0 && i < src.len() {
+        let byte = src[i];
+        i += 1;
+        let esc = ESCAPED_LUT[usize::from(byte)];
+        if esc[0] != 0 {
+            // SAFETY: caller guarantees capacity.
+            unsafe {
+                p.cast::<[u8; 2]>().write(esc);
+                p = p.add(2);
+            }
+            c_col = 2;
+        } else {
+            // SAFETY: caller guarantees capacity.
+            unsafe {
+                p.write(byte.wrapping_add(42));
+                p = p.add(1);
+            }
+            c_col = 1;
+        }
+    }
+    while i < src.len() {
+        let mut byte = src[i];
+        i += 1;
+        if c_col < line_size - 1 {
+            let wire = ESCAPE_LUT[usize::from(byte)];
+            if wire == 0 {
+                // SAFETY: caller guarantees capacity.
+                unsafe {
+                    p.cast::<[u8; 2]>().write([b'=', byte.wrapping_add(106)]);
+                    p = p.add(2);
+                }
+                c_col += 2;
+            } else {
+                // SAFETY: caller guarantees capacity.
+                unsafe {
+                    p.write(wire);
+                    p = p.add(1);
+                }
+                c_col += 1;
+            }
+        } else {
+            if c_col < line_size {
+                let esc = ESCAPED_LUT[usize::from(byte)];
+                if esc[0] != 0 && byte != b'.'.wrapping_sub(42) {
+                    // SAFETY: caller guarantees capacity.
+                    unsafe {
+                        p.cast::<[u8; 2]>().write(esc);
+                        p = p.add(2);
+                    }
+                    c_col += 2;
+                } else {
+                    // SAFETY: caller guarantees capacity.
+                    unsafe {
+                        p.write(byte.wrapping_add(42));
+                        p = p.add(1);
+                    }
+                    c_col += 1;
+                }
+                if i == src.len() {
+                    break;
+                }
+                byte = src[i];
+                i += 1;
+            }
+            // Handle EOL: write CRLF + first char of the next line.
+            let esc = ESCAPED_LUT[usize::from(byte)];
+            if esc[0] != 0 {
+                // SAFETY: caller guarantees capacity.
+                unsafe {
+                    p.cast::<[u8; 4]>().write([b'\r', b'\n', esc[0], esc[1]]);
+                    p = p.add(4);
+                }
+                c_col = 2;
+            } else {
+                // SAFETY: caller guarantees capacity.
+                unsafe {
+                    p.cast::<[u8; 4]>()
+                        .write([b'\r', b'\n', byte.wrapping_add(42), 0]);
+                    p = p.add(3);
+                }
+                c_col = 1;
+            }
+        }
+    }
+    *col = c_col;
+    // SAFETY: `p` started at `dst` and advanced within the caller's writable buffer.
+    unsafe { p.offset_from_unsigned(dst) }
+}
+
+/// Appends the yEnc encoding of `src` to `dst` using `kernel`, or scalar code when `kernel`
+/// is `None` or `line_size < MIN_SIMD_LINE`.
+#[inline]
+pub(crate) fn encode_into(
+    kernel: Option<Supported>,
+    src: &[u8],
+    line_size: u16,
+    dst: &mut Vec<u8>,
+) {
+    if src.is_empty() {
+        return;
+    }
+    let width = usize::from(line_size);
+    let Some(Supported(kernel)) = kernel else {
+        scalar::encode_into(src, line_size, dst);
+        return;
+    };
+    if width < MIN_SIMD_LINE {
+        scalar::encode_into(src, line_size, dst);
+        return;
+    }
+
+    // Reserve for typical expansion (~3.2% at line_size 128) only when the caller did not
+    // already provide a close-fitting buffer. Geometric chunking below guarantees we stay
+    // inside `dst.capacity()` without allocating 2x upfront or zero-filling.
+    let typical = src.len() + src.len() / 20 + (src.len() * 2) / width + STORE_OVERHANG + 64;
+    let tight = src.len() + src.len() / 32 + STORE_OVERHANG;
+    if dst.capacity() - dst.len() < tight {
+        dst.reserve(typical);
+    }
+
+    let mut pos = 0;
+    let mut col = 0usize;
+    while pos < src.len() {
+        let rest = src.len() - pos;
+        let spare = dst.capacity() - dst.len();
+        let mut take = max_input_for_spare(spare, width).min(rest);
+        if take < rest && take < MIN_CHUNK_IN {
+            // Buffer is running low (either a tight pre-allocation or dense escapes).
+            // Reserve enough to finish the rest even in the worst case.
+            dst.reserve(max_encoded_len(rest, width));
+            take = rest;
+        } else if take == 0 {
+            dst.reserve(max_encoded_len(rest, width));
+            take = rest;
+        }
+
+        let chunk = &src[pos..pos + take];
+        let base_len = dst.len();
+        // SAFETY: `take <= max_input_for_spare(spare, width)` (or we just reserved
+        // `max_encoded_len(rest, width)`), so `dst`'s spare capacity is at least
+        // `max_encoded_len(take, width)`. `width >= MIN_SIMD_LINE`, and `kernel` came from
+        // `available`.
+        let written = unsafe {
+            let out = dst.as_mut_ptr().add(base_len);
+            let (consumed, simd_written) =
+                (kernel.encode)(width, &mut col, chunk.as_ptr(), chunk.len(), out);
+            let tail_written =
+                encode_scalar_tail(width, &mut col, &chunk[consumed..], out.add(simd_written));
+            simd_written + tail_written
+        };
+        // SAFETY: `kernel.encode` and `encode_scalar_tail` initialized `written` bytes of
+        // spare capacity, and `written <= max_encoded_len(take, width) <= spare`.
+        unsafe { dst.set_len(base_len + written) };
+        pos += take;
+    }
+
+    // Trailing space or tab at the end of the encoded body must be escaped.
+    if let Some(&last @ (b' ' | b'\t')) = dst.last() {
+        let last_idx = dst.len() - 1;
+        dst[last_idx] = b'=';
+        dst.push(last.wrapping_add(64));
+    }
+}

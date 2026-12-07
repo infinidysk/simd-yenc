@@ -5,7 +5,9 @@
 //!   on other targets. It reads a dot-stuffed NNTP article body and stops at the `=yend`
 //!   line or the NNTP terminator.
 //! - [`decode`] is a scalar decoder for any chunk of yEnc data, with or without dot-stuffing.
-//! - [`encode`] is a scalar encoder for yEnc body lines.
+//! - [`encode`] and [`encode_into`] encode data as yEnc body lines with the fastest SIMD
+//!   kernel for the CPU (AVX-512 VBMI2, AVX2, AVX, SSSE3 or SSE2 on x86-64, NEON on arm64,
+//!   and scalar code on other targets).
 //! - [`crc32`] picks a CRC-32 implementation for the CPU at run time.
 //!
 //! ```
@@ -37,6 +39,11 @@ mod block;
 mod crc_chain;
 #[cfg(target_arch = "x86_64")]
 mod crc_fold;
+mod encode;
+#[cfg(target_arch = "aarch64")]
+mod encode_neon;
+#[cfg(target_arch = "x86_64")]
+mod encode_x86;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
@@ -99,9 +106,21 @@ pub fn decode_incremental(
 
 /// Encodes `src` as yEnc body lines of `line_size` characters separated by CRLF.
 ///
-/// Output has no `=ybegin`/`=yend` headers and no trailing CRLF. The encoder is scalar.
+/// Output has no `=ybegin`/`=yend` headers and no trailing CRLF. Picks the fastest SIMD
+/// encoder kernel for the CPU at run time.
 pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
-    scalar::encode(src, line_size)
+    let mut out = Vec::new();
+    encode_into(src, line_size, &mut out);
+    out
+}
+
+/// Appends the yEnc body encoding of `src` (lines of `line_size` characters separated by
+/// CRLF, no headers and no trailing CRLF) to `dst`.
+///
+/// Picks the fastest SIMD encoder kernel for the CPU at run time and writes directly into
+/// `dst`'s spare capacity without zero-filling.
+pub fn encode_into(src: &[u8], line_size: u16, dst: &mut Vec<u8>) {
+    encode::encode_into(encode::best(), src, line_size, dst);
 }
 
 /// Continues a standard CRC-32 (IEEE, as used by yEnc and PAR2) over `data`.
