@@ -27,7 +27,9 @@
 //! The decoder is a Rust port of the algorithm of
 //! [rapidyenc](https://github.com/animetosho/rapidyenc) (public domain / CC0), which removes
 //! `=`, CR and LF inside the vector. It gives the same output, consumed counts and carried
-//! state as rapidyenc on every input the tests in `parity.rs` cover.
+//! state as rapidyenc on every input the tests in `parity.rs` cover, except one escaped-CR
+//! case at a 64-byte alignment boundary where rapidyenc's AVX2 path drops the byte and this
+//! decoder keeps it (see `plain_decode_ignores_chunk_address`).
 #![allow(unsafe_code)] // SIMD intrinsics and writes into spare `Vec` capacity.
 
 mod block;
@@ -56,6 +58,10 @@ pub struct DecoderState(i32);
 ///
 /// With `raw`, NNTP dot-stuffing is undone too. `state` carries escape and
 /// line-start context so a body can be decoded in arbitrary chunks.
+///
+/// For rapidyenc parity, one malformed-input quirk is kept when `raw` is `true`: if a
+/// chunk is only `b"\r"` or `b"\r\n"` immediately after a carried escape, the escaped CR
+/// byte is written to `dst[0]` but `decode` returns `0`.
 ///
 /// # Panics
 ///
@@ -190,5 +196,17 @@ mod tests {
         let mut out = [0; 3];
         let n = decode(true, b"..*", &mut out, &mut DecoderState::default());
         assert_eq!(&out[..n], [b'.'.wrapping_sub(42), 0]);
+    }
+
+    #[test]
+    fn decode_unescapes_carried_line_eq_state() {
+        let mut out = Vec::with_capacity(4);
+        let mut state = DecoderState::default();
+        let (used, end) = decode_incremental(b"=", &mut out, &mut state);
+        assert_eq!((used, end), (1, DecodeEnd::None));
+
+        let mut buf = [0; 1];
+        let n = decode(false, b"@", &mut buf, &mut state);
+        assert_eq!((n, buf[0]), (1, b'@'.wrapping_sub(106)));
     }
 }

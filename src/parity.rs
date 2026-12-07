@@ -310,9 +310,9 @@ impl Run {
 
             let (used, end) = block::decode_incremental(self.kernel, input, &mut out, &mut state);
             assert_eq!(out.capacity(), capacity, "{name} grew the output buffer");
-            // `None` is the scalar decoder. The public function would be the kernel itself.
+            // Compare directly against the scalar decoder, bypassing `block::decode_incremental`.
             let expected =
-                block::decode_incremental(None, input, &mut reference, &mut reference_state);
+                crate::scalar::decode_incremental(input, &mut reference, &mut reference_state);
             let difference = first_difference(
                 (used, end, &out, state),
                 (expected.0, expected.1, &reference, reference_state),
@@ -526,25 +526,31 @@ const GOLDEN: [(&str, u64); 7] = [
 const ENCODE_GOLDEN: u64 = 0x2987_e8f3_537f_c4a5;
 const DECODE_GOLDEN: u64 = 0x7fd1_a7bc_73f1_4dd5;
 const CRC_GOLDEN: u32 = 0x9afb_632c;
+const LONG_CALLS_GOLDEN: u64 = 0x1577_22d7_4089_6ba3;
 
 #[test]
 fn every_kernel_matches_rapidyenc() {
-    let names: Vec<_> = block::available()
-        .into_iter()
-        .map(|kernel| kernel.0)
-        .collect();
+    let available = block::available();
+    let names: Vec<_> = available.iter().map(|&(name, _)| name).collect();
     // Shown with `--nocapture`, so a CI log says which kernels its CPU tested.
     println!("yEnc kernels on this CPU, best first: {names:?}");
+    let best = block::best();
+    assert!(
+        best == available.first().map(|&(_, kernel)| kernel),
+        "best() disagreed with available().first()"
+    );
     // The CPU model job sets this to the kernel that the emulated CPU must select.
     if let Ok(expected) = std::env::var("YENC_EXPECT_KERNEL") {
-        assert_eq!(
-            names.first().copied(),
-            Some(expected.as_str()),
-            "selected kernel"
-        );
+        let selected = best.and_then(|kernel| {
+            available
+                .iter()
+                .find_map(|&(name, candidate)| (candidate == kernel).then_some(name))
+        });
+        assert_eq!(selected, Some(expected.as_str()), "selected kernel");
     }
-    let kernels = block::available().into_iter();
-    let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
+    let kernels = available
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
     for (name, kernel) in kernels.chain([("scalar", None)]) {
         assert_eq!(sections(name, kernel), GOLDEN, "kernel {name}");
     }
@@ -715,6 +721,7 @@ fn long_calls_match_rapidyenc() {
                 run.whole(&wire);
             }
         }
+        assert_eq!(run.digest, LONG_CALLS_GOLDEN, "kernel {name}");
     }
 }
 

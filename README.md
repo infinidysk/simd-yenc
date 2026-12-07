@@ -18,12 +18,13 @@ simd-yenc = "0.1"
 ```rust
 use simd_yenc::{DecoderState, crc32, decode_incremental};
 
-/// Decodes one article body as it comes from the NNTP server (dot-stuffed, ending in
-/// `.\r\n` or a `=yend` line) and returns the data with its CRC-32.
-fn decode_article(body: &[u8]) -> (Vec<u8>, u32) {
-    let mut out = Vec::with_capacity(body.len());
+/// Decodes one yEnc article payload (after the `=ybegin` and optional `=ypart` header
+/// lines, still dot-stuffed and ending in `=yend` or `.\r\n`) and returns the data with
+/// its CRC-32.
+fn decode_article(payload: &[u8]) -> (Vec<u8>, u32) {
+    let mut out = Vec::with_capacity(payload.len());
     let mut state = DecoderState::default();
-    let (_consumed, _end) = decode_incremental(body, &mut out, &mut state);
+    let (_consumed, _end) = decode_incremental(payload, &mut out, &mut state);
     let crc = crc32(0, &out);
     (out, crc)
 }

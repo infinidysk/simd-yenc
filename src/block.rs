@@ -55,6 +55,16 @@ pub(crate) struct Kernel {
 #[derive(Clone, Copy)]
 pub(crate) struct Supported(&'static Kernel);
 
+#[cfg(test)]
+impl PartialEq for Supported {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+#[cfg(test)]
+impl Eq for Supported {}
+
 /// The kernels this CPU supports with their names. The first is the one that the crate
 /// uses; the others are in the order of their feature levels.
 #[cfg_attr(
