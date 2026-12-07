@@ -1,0 +1,58 @@
+[package]
+name = "simd-yenc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Fast yEnc decoding, encoding and CRC-32 with SIMD kernels for x86 (SSE2 to AVX-512 VBMI2) and arm64 (NEON)"
+license = "MIT"
+repository = "https://github.com/infinidysk/simd-yenc"
+readme = "README.md"
+keywords = ["yenc", "usenet", "nntp", "simd", "crc32"]
+categories = ["encoding", "parser-implementations"]
+include = ["/src", "/LICENSE", "/README.md"]
+
+# Standalone: this crate is the workspace root.
+[workspace]
+
+[dependencies]
+crc32fast = "1.5.2"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+# The crate needs `unsafe` for SIMD and opts back in with a crate-level `#![allow(unsafe_code)]`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+# Selected nursery lints.
+significant_drop_tightening = "warn"
+redundant_clone = "warn"
+use_self = "warn"
+or_fun_call = "warn"
+# Restriction lints.
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
+# The SIMD kernels are too slow to test unoptimized.
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

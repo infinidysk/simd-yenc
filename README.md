@@ -1,0 +1,120 @@
+# simd-yenc
+
+[![crates.io](https://img.shields.io/crates/v/simd-yenc.svg)](https://crates.io/crates/simd-yenc)
+[![docs.rs](https://img.shields.io/docsrs/simd-yenc)](https://docs.rs/simd-yenc)
+[![CI](https://github.com/infinidysk/simd-yenc/actions/workflows/ci.yml/badge.svg)](https://github.com/infinidysk/simd-yenc/actions/workflows/ci.yml)
+
+Fast yEnc decoding, yEnc encoding and CRC-32 in Rust, with SIMD kernels for x86-64 (SSE2 to AVX-512 VBMI2) and arm64 (NEON).
+
+simd-yenc is a Rust port of the algorithm of [rapidyenc](https://github.com/animetosho/rapidyenc), the decoder behind SABnzbd's sabctools. It gives the same output as rapidyenc. It has no C or C++ code and no build script.
+
+## Usage
+
+```toml
+[dependencies]
+simd-yenc = "0.1"
+```
+
+```rust
+use simd_yenc::{DecoderState, crc32, decode_incremental};
+
+/// Decodes one article body as it comes from the NNTP server (dot-stuffed, ending in
+/// `.\r\n` or a `=yend` line) and returns the data with its CRC-32.
+fn decode_article(body: &[u8]) -> (Vec<u8>, u32) {
+    let mut out = Vec::with_capacity(body.len());
+    let mut state = DecoderState::default();
+    let (_consumed, _end) = decode_incremental(body, &mut out, &mut state);
+    let crc = crc32(0, &out);
+    (out, crc)
+}
+```
+
+`decode_incremental` also works on chunks as they arrive from the socket: keep the `DecoderState` between calls and reserve space in the output `Vec` first.
+
+## API
+
+| Function | What it does |
+|---|---|
+| `decode_incremental` | Decodes a dot-stuffed NNTP article body with the fastest SIMD kernel for the CPU. Stops at a `=y` control line or the NNTP terminator. |
+| `decode` | Decodes any chunk of yEnc data, with or without dot-stuffing. Scalar. |
+| `encode` | Encodes data as yEnc body lines. Scalar. |
+| `crc32` | Continues a standard CRC-32 (IEEE, as yEnc and PAR2 use it) with the fastest implementation for the CPU. |
+
+## Kernels
+
+simd-yenc picks the kernel at run time, on first use.
+
+| CPU | Decode kernel | CRC-32 |
+|---|---|---|
+| x86-64 with AVX-512 VBMI2 (Ice Lake, Zen 4 and newer) | `vbmi2` | `crc32fast` (`VPCLMULQDQ`) |
+| x86-64 with AVX2 | `avx2` | rapidyenc's `PCLMULQDQ` fold loop, or `crc32fast` where it measured faster |
+| x86-64 with AVX | `avx` | as above |
+| x86-64 with SSSE3 | `ssse3-popcnt`, `ssse3`, or `ssse3-popcnt-ahead` on Tremont | as above |
+| x86-64 with a slow byte shuffle (Bonnell, Saltwell, Silvermont) | `sse2` | as above |
+| arm64 | `neon` | `crc32fast` (`PMULL`), or one chain of `crc32x` on cores without `PMULL` |
+| other targets | scalar | `crc32fast` |
+
+## Benchmarks
+
+Speed in MB/s (10<sup>6</sup> bytes per second) on one core. Each row runs rapidyenc and simd-yenc in the same process, one after the other, on the same generated data. rapidyenc is at commit [`d223ecc`](https://github.com/animetosho/rapidyenc/commit/d223ecc92aa20e95e86827f341a7019ba7b62ecb), built with its own CMake flags.
+
+### Apple M4 Pro (arm64, NEON)
+
+| Workload | rapidyenc | simd-yenc | simd-yenc / rapidyenc |
+|---|---:|---:|---:|
+| Article decode, 128 KiB reads | 9,914 | 17,875 | **1.80×** |
+| Article decode, 16 KiB reads | 9,684 | 17,244 | **1.78×** |
+| Article decode, 4 KiB reads | 8,989 | 16,683 | **1.86×** |
+| Article decode, 1460-byte reads | 7,267 | 14,208 | **1.96×** |
+| Article decode, 1 KiB reads | 6,829 | 13,495 | **1.98×** |
+| Decode then CRC-32, 128 KiB reads | 5,494 | 14,886 | **2.71×** |
+| No escapes, line breaks only | 16,194 | 24,391 | **1.51×** |
+| Every byte escaped | 6,168 | 9,799 | **1.59×** |
+| Twice the escape rate | 10,915 | 16,500 | **1.51×** |
+| 4 KiB articles, each one different | 8,811 | 14,803 | **1.68×** |
+| Every line starts with a stuffed dot | 9,683 | 22,299 | **2.30×** |
+| CRC-32, 128 KiB chunks | 11,970 | 101,446 | **8.47×** |
+| CRC-32, 64 KiB chunks | 11,956 | 100,569 | **8.41×** |
+| CRC-32, 1 KiB chunks | 11,828 | 44,623 | **3.77×** |
+| CRC-32, 32-byte chunks | 9,056 | 9,870 | **1.09×** |
+
+### Intel Core Ultra 7 258V (x86-64, Lion Cove P-core, AVX2)
+
+| Workload | rapidyenc | simd-yenc | simd-yenc / rapidyenc |
+|---|---:|---:|---:|
+| Article decode, 128 KiB reads | 13,982 | 22,884 | **1.64×** |
+| Article decode, 16 KiB reads | 13,444 | 22,050 | **1.64×** |
+| Article decode, 4 KiB reads | 12,026 | 20,510 | **1.71×** |
+| Article decode, 1460-byte reads | 8,864 | 15,919 | **1.80×** |
+| Article decode, 1 KiB reads | 8,459 | 14,663 | **1.73×** |
+| Decode then CRC-32, 128 KiB reads | 11,159 | 18,333 | **1.64×** |
+| No escapes, line breaks only | 27,052 | 31,449 | **1.16×** |
+| Every byte escaped | 10,711 | 11,999 | **1.12×** |
+| Twice the escape rate | 16,638 | 22,229 | **1.34×** |
+| 4 KiB articles, each one different | 10,418 | 18,092 | **1.74×** |
+| Every line starts with a stuffed dot | 13,515 | 21,806 | **1.61×** |
+| CRC-32, 128 KiB chunks | 54,577 | 91,593 | **1.68×** |
+| CRC-32, 64 KiB chunks | 54,265 | 91,465 | **1.69×** |
+| CRC-32, 1 KiB chunks | 31,794 | 47,849 | **1.50×** |
+| CRC-32, 32-byte chunks | 2,228 | 4,821 | **2.16×** |
+
+On the same laptop with the Speculative Store Bypass Disable (SSBD) mitigation on, every decode row is between 1.02× and 1.74×.
+
+## Testing
+
+- The tests compare every decode call of every kernel the CPU supports with the scalar decoder, on fixed cases and on generated inputs (proptest): the output, the consumed count and the carried state.
+- Digests of the fixed cases were recorded while each call was also compared with rapidyenc, so the tests keep rapidyenc's results as the reference.
+- CI runs the tests on x86-64 Linux, arm64 Linux, macOS and a target without SIMD, and on 14 Intel CPU models from Pentium 4 to Sapphire Rapids in [Intel SDE](https://www.intel.com/content/www/us/en/developer/articles/tool/software-development-emulator.html). Each model must pick its expected kernel.
+- `unsafe` is limited to the SIMD intrinsics and the writes into the spare capacity of the output `Vec`. Every `unsafe` block states why it is sound.
+
+## Minimum Rust version
+
+Rust 1.94. Raising it is a minor version change while simd-yenc is below 1.0.
+
+## Credits
+
+The decoder algorithm and the x86 CRC-32 fold loop come from [rapidyenc](https://github.com/animetosho/rapidyenc) by animetosho, released into the public domain (CC0). simd-yenc started as the yEnc crate of [infinidysk](https://github.com/infinidysk/infinidysk).
+
+## License
+
+[MIT](LICENSE)
