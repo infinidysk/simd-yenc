@@ -289,6 +289,65 @@ unsafe fn encode_scalar_tail(line_size: usize, col: &mut usize, src: &[u8], dst:
     unsafe { p.offset_from_unsigned(dst) }
 }
 
+/// Appends `src` to `dst` using safe bounds-checked pushes, starting at `*col`, for
+/// `line_size >= MIN_SIMD_LINE`. Used for the small tail when `dst`'s remaining spare
+/// capacity is below worst-case SIMD headroom so close-fitting buffers are not doubled.
+fn encode_scalar_push(line_size: usize, col: &mut usize, src: &[u8], dst: &mut Vec<u8>) {
+    let mut i = 0;
+    let mut c_col = *col;
+    if c_col == 0 && i < src.len() {
+        let byte = src[i];
+        i += 1;
+        let esc = ESCAPED_LUT[usize::from(byte)];
+        if esc[0] != 0 {
+            dst.extend_from_slice(&esc);
+            c_col = 2;
+        } else {
+            dst.push(byte.wrapping_add(42));
+            c_col = 1;
+        }
+    }
+    while i < src.len() {
+        let mut byte = src[i];
+        i += 1;
+        if c_col < line_size - 1 {
+            let wire = ESCAPE_LUT[usize::from(byte)];
+            if wire == 0 {
+                dst.extend_from_slice(&[b'=', byte.wrapping_add(106)]);
+                c_col += 2;
+            } else {
+                dst.push(wire);
+                c_col += 1;
+            }
+        } else {
+            if c_col < line_size {
+                let esc = ESCAPED_LUT[usize::from(byte)];
+                if esc[0] != 0 && byte != b'.'.wrapping_sub(42) {
+                    dst.extend_from_slice(&esc);
+                    c_col += 2;
+                } else {
+                    dst.push(byte.wrapping_add(42));
+                    c_col += 1;
+                }
+                if i == src.len() {
+                    break;
+                }
+                byte = src[i];
+                i += 1;
+            }
+            let esc = ESCAPED_LUT[usize::from(byte)];
+            if esc[0] != 0 {
+                dst.extend_from_slice(&[b'\r', b'\n', esc[0], esc[1]]);
+                c_col = 2;
+            } else {
+                dst.extend_from_slice(&[b'\r', b'\n', byte.wrapping_add(42)]);
+                c_col = 1;
+            }
+        }
+    }
+    *col = c_col;
+}
+
 /// Appends the yEnc encoding of `src` to `dst` using `kernel`, or scalar code when `kernel`
 /// is `None` or `line_size < MIN_SIMD_LINE`.
 #[inline]
@@ -311,12 +370,12 @@ pub(crate) fn encode_into(
         return;
     }
 
-    // Reserve for typical expansion (~3.2% at line_size 128) only when the caller did not
-    // already provide a close-fitting buffer. Geometric chunking below guarantees we stay
-    // inside `dst.capacity()` without allocating 2x upfront or zero-filling.
-    let typical = src.len() + src.len() / 20 + (src.len() * 2) / width + STORE_OVERHANG + 64;
-    let tight = src.len() + src.len() / 32 + STORE_OVERHANG;
-    if dst.capacity() - dst.len() < tight {
+    // Reserve for typical expansion (~3.2% at line_size 128) only when `dst` provably cannot
+    // fit even 1:1 output. Otherwise keep the caller's pre-sized buffer: geometric chunking
+    // runs SIMD while worst-case headroom exists, and `encode_scalar_push` finishes any small
+    // remainder without doubling a close-fitting buffer.
+    if dst.capacity() - dst.len() < src.len() {
+        let typical = src.len() + src.len() / 20 + (src.len() * 2) / width + STORE_OVERHANG + 64;
         dst.reserve(typical);
     }
 
@@ -327,21 +386,27 @@ pub(crate) fn encode_into(
         let spare = dst.capacity() - dst.len();
         let mut take = max_input_for_spare(spare, width).min(rest);
         if take < rest && take < MIN_CHUNK_IN {
-            // Buffer is running low (either a tight pre-allocation or dense escapes).
-            // Reserve enough to finish the rest even in the worst case.
-            dst.reserve(max_encoded_len(rest, width));
-            take = rest;
-        } else if take == 0 {
-            dst.reserve(max_encoded_len(rest, width));
-            take = rest;
+            if rest > spare {
+                // yEnc output is always at least `rest` bytes, so `dst` must grow. Reserve
+                // enough for the remainder even in the worst case so we grow at most once.
+                dst.reserve(max_encoded_len(rest, width));
+                take = rest;
+            } else {
+                // Only a small tail remains (`rest <= spare` and `take < MIN_CHUNK_IN`).
+                // Finish with bounds-checked pushes so a close-fitting buffer is not doubled
+                // when the output actually fits.
+                encode_scalar_push(width, &mut col, &src[pos..], dst);
+                break;
+            }
         }
 
         let chunk = &src[pos..pos + take];
         let base_len = dst.len();
+        let bound = max_encoded_len(take, width);
+        debug_assert!(dst.capacity() - base_len >= bound);
         // SAFETY: `take <= max_input_for_spare(spare, width)` (or we just reserved
-        // `max_encoded_len(rest, width)`), so `dst`'s spare capacity is at least
-        // `max_encoded_len(take, width)`. `width >= MIN_SIMD_LINE`, and `kernel` came from
-        // `available`.
+        // `max_encoded_len(rest, width)`), so `dst`'s spare capacity is at least `bound`.
+        // `width >= MIN_SIMD_LINE`, and `kernel` came from `available`.
         let written = unsafe {
             let out = dst.as_mut_ptr().add(base_len);
             let (consumed, simd_written) =
@@ -350,8 +415,10 @@ pub(crate) fn encode_into(
                 encode_scalar_tail(width, &mut col, &chunk[consumed..], out.add(simd_written));
             simd_written + tail_written
         };
+        debug_assert!(written <= bound);
+        debug_assert!(base_len + written <= dst.capacity());
         // SAFETY: `kernel.encode` and `encode_scalar_tail` initialized `written` bytes of
-        // spare capacity, and `written <= max_encoded_len(take, width) <= spare`.
+        // spare capacity, and `written <= bound <= dst.capacity() - base_len`.
         unsafe { dst.set_len(base_len + written) };
         pos += take;
     }
@@ -362,4 +429,46 @@ pub(crate) fn encode_into(
         dst[last_idx] = b'=';
         dst.push(last.wrapping_add(64));
     }
+}
+
+/// Runs `kernel` and `encode_scalar_tail` into a buffer with `CANARY` guard bytes immediately
+/// past `max_encoded_len(src.len(), line_size)`, returning the encoded bytes and asserting no
+/// store crossed the promised bound.
+#[cfg(test)]
+pub(crate) fn encode_checked_bounds(kernel: Supported, src: &[u8], line_size: u16) -> Vec<u8> {
+    const CANARY: u8 = 0xA5;
+    const GUARD: usize = 256;
+    let width = usize::from(line_size);
+    assert!(width >= MIN_SIMD_LINE);
+    let bound = max_encoded_len(src.len(), width);
+    let mut buf = vec![CANARY; bound + GUARD];
+    let mut col = 0;
+    // SAFETY: `buf` is writable for `bound` bytes (plus `GUARD`), `width >= MIN_SIMD_LINE`,
+    // and `kernel` came from `available`.
+    let written = unsafe {
+        let (consumed, simd_written) =
+            (kernel.0.encode)(width, &mut col, src.as_ptr(), src.len(), buf.as_mut_ptr());
+        let tail_written = encode_scalar_tail(
+            width,
+            &mut col,
+            &src[consumed..],
+            buf.as_mut_ptr().add(simd_written),
+        );
+        simd_written + tail_written
+    };
+    assert!(
+        written <= bound,
+        "written {written} exceeded max_encoded_len {bound}"
+    );
+    assert!(
+        buf[bound..].iter().all(|&b| b == CANARY),
+        "kernel wrote past max_encoded_len ({bound}) into guard region"
+    );
+    buf.truncate(written);
+    if let Some(&last @ (b' ' | b'\t')) = buf.last() {
+        let last_idx = buf.len() - 1;
+        buf[last_idx] = b'=';
+        buf.push(last.wrapping_add(64));
+    }
+    buf
 }

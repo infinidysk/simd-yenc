@@ -135,7 +135,9 @@ pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderS
 /// Encodes `src` as yEnc lines of `line_size` characters separated by CRLF, appending to `out`.
 pub(crate) fn encode_into(src: &[u8], line_size: u16, out: &mut Vec<u8>) {
     let width = usize::from(line_size);
-    out.reserve(src.len() + src.len() / 32 + 2);
+    if out.capacity() - out.len() < src.len() {
+        out.reserve(src.len() + src.len() / 32 + 2);
+    }
     let mut column = 0;
     for (index, &byte) in src.iter().enumerate() {
         if column != 0 && column >= width {

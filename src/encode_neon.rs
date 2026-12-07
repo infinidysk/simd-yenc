@@ -257,6 +257,9 @@ unsafe fn encode(
     dst: *mut u8,
 ) -> (usize, usize) {
     // 64 bytes look-ahead: 32 for the main iteration plus 32 for `encode_eol_handle_pre`.
+    // `encode_eol_handle_pre` encodes 31 bytes onto the new line (up to 62 output bytes if
+    // every byte is escaped) without re-checking `col >= 0`, so NEON requires `line_size >= 64`
+    // (shorter lines return `(0, 0)` and fall back to the scalar tail, matching rapidyenc).
     const INPUT_OFFSET: usize = 63;
     if len <= INPUT_OFFSET || line_size < 64 {
         return (0, 0);

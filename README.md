@@ -38,8 +38,8 @@ fn decode_article(payload: &[u8]) -> (Vec<u8>, u32) {
 |---|---|
 | `decode_incremental` | Decodes a dot-stuffed NNTP article body with the fastest SIMD kernel for the CPU. Stops at a `=y` control line or the NNTP terminator. |
 | `decode` | Decodes any chunk of yEnc data, with or without dot-stuffing. Scalar. |
-| `encode` | Encodes data as yEnc body lines with the fastest SIMD kernel for the CPU. |
-| `encode_into` | Appends yEnc body lines to an existing `Vec<u8>` with the fastest SIMD kernel for the CPU, writing directly into spare capacity. |
+| `encode` | Encodes data as yEnc body lines with the fastest SIMD kernel for the CPU (`line_size >= 64` on arm64, `>= 16` on x86-64; scalar for shorter lines). |
+| `encode_into` | Appends yEnc body lines to an existing `Vec<u8>` with the fastest SIMD kernel for the CPU, writing directly into spare capacity without growing a buffer that already fits. |
 | `crc32` | Continues a standard CRC-32 (IEEE, as yEnc and PAR2 use it) with the fastest implementation for the CPU. |
 
 ## Kernels
@@ -123,7 +123,7 @@ Rust 1.94. Raising it is a minor version change while simd-yenc is below 1.0.
 
 ## Credits
 
-The decoder algorithm and the x86 CRC-32 fold loop come from [rapidyenc](https://github.com/animetosho/rapidyenc) by animetosho, released into the public domain (CC0). simd-yenc started as the yEnc crate of [infinidysk](https://github.com/infinidysk/infinidysk).
+The decoder and encoder algorithms and the x86 CRC-32 fold loop come from [rapidyenc](https://github.com/animetosho/rapidyenc) by animetosho, released into the public domain (CC0). simd-yenc started as the yEnc crate of [infinidysk](https://github.com/infinidysk/infinidysk).
 
 ## License
 

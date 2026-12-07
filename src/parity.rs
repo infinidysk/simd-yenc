@@ -563,10 +563,20 @@ fn encode_matches_rapidyenc() {
     let available = encode::available();
     let names: Vec<_> = available.iter().map(|&(name, _)| name).collect();
     println!("yEnc encode kernels on this CPU, best first: {names:?}");
+    let best = encode::best();
     assert!(
-        encode::best() == available.first().map(|&(_, kernel)| kernel),
+        best == available.first().map(|&(_, kernel)| kernel),
         "encode::best() disagreed with encode::available().first()"
     );
+    // The CPU model job sets this to the encode kernel that the emulated CPU must select.
+    if let Ok(expected) = std::env::var("YENC_EXPECT_ENCODE_KERNEL") {
+        let selected = best.and_then(|kernel| {
+            available
+                .iter()
+                .find_map(|&(name, candidate)| (candidate == kernel).then_some(name))
+        });
+        assert_eq!(selected, Some(expected.as_str()), "selected encode kernel");
+    }
     let kernels = available
         .into_iter()
         .map(|(name, kernel)| (name, Some(kernel)));
@@ -657,6 +667,80 @@ fn every_encode_kernel_handles_edge_cases() {
                 encode::encode_into(kernel, &data, width, &mut out);
                 let expected = scalar::encode(&data, width);
                 assert_eq!(out, expected, "{name} mismatch width={width} len={len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_into_does_not_grow_exact_capacity_buffer() {
+    let mut rng = Rng(0x2026_7500);
+    let article = rng.bytes(750_000);
+    let small = rng.bytes(500);
+    let plain = vec![0u8; 4096];
+    let trailing_space = {
+        let mut v = rng.bytes(10_000);
+        v.push(b' '.wrapping_sub(42));
+        v
+    };
+    let cases: [(&str, &[u8], u16); 4] = [
+        ("750k article", &article, 128),
+        ("500 B", &small, 128),
+        ("4k plain", &plain, 64),
+        ("trailing space", &trailing_space, 128),
+    ];
+    let kernels = encode::available()
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        for (label, data, width) in cases {
+            let expected = scalar::encode(data, width);
+            let prefix = b"Header: x\r\n\r\n";
+            let exact_cap = prefix.len() + expected.len();
+            let mut out = Vec::with_capacity(exact_cap);
+            out.extend_from_slice(prefix);
+            let cap_before = out.capacity();
+            encode::encode_into(kernel, data, width, &mut out);
+            assert_eq!(
+                &out[prefix.len()..],
+                expected.as_slice(),
+                "{name} ({label}) output mismatch"
+            );
+            assert_eq!(
+                out.capacity(),
+                cap_before,
+                "{name} ({label}) reallocated a buffer that already fit ({cap_before} -> {})",
+                out.capacity()
+            );
+        }
+    }
+}
+
+#[test]
+fn every_encode_kernel_stays_within_max_encoded_len() {
+    let mut rng = Rng(0x2026_0A5A);
+    let random = rng.bytes(8192);
+    let all_esc = vec![0u8.wrapping_sub(42); 4096];
+    let no_esc = vec![0u8; 4096];
+    for (name, kernel) in encode::available() {
+        for width in [12u16, 16, 32, 64, 128, 255] {
+            for data in [
+                &random[..63],
+                &random[..64],
+                &random[..65],
+                &random[..129],
+                &random[..],
+                &all_esc[..],
+                &no_esc[..],
+            ] {
+                let got = encode::encode_checked_bounds(kernel, data, width);
+                let expected = scalar::encode(data, width);
+                assert_eq!(
+                    got,
+                    expected,
+                    "{name} canary test mismatch width={width} len={}",
+                    data.len()
+                );
             }
         }
     }
