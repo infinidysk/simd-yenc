@@ -1,0 +1,198 @@
+name: Fuzz
+
+on:
+  schedule:
+    # Weekly on Sundays at 06:00 UTC.
+    - cron: "0 6 * * 0"
+  pull_request:
+    paths:
+      - src/block.rs
+      - src/x86.rs
+      - src/neon.rs
+      - src/encode.rs
+      - src/encode_x86.rs
+      - src/encode_neon.rs
+      - src/crc_fold.rs
+      - src/crc_chain.rs
+      - src/scalar.rs
+      - src/lib.rs
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Single fuzz target to run, or all"
+        type: choice
+        default: all
+        options:
+          - all
+          - decode_incremental
+          - encode_roundtrip
+          - crc32
+      duration_seconds:
+        description: "Seconds to fuzz each target (1-1800, default 600)"
+        type: string
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-26.04
+            target_triple: x86_64-unknown-linux-gnu
+            target: decode_incremental
+          - arch: x64
+            runner: ubuntu-26.04
+            target_triple: x86_64-unknown-linux-gnu
+            target: encode_roundtrip
+          - arch: x64
+            runner: ubuntu-26.04
+            target_triple: x86_64-unknown-linux-gnu
+            target: crc32
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+            target: decode_incremental
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+            target: encode_roundtrip
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+            target: crc32
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Select target
+        id: select
+        env:
+          SELECTED: ${{ inputs.target || 'all' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$SELECTED" != "all" && "$SELECTED" != "$TARGET" ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.select.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.select.outputs.run == 'true'
+        name: Read pinned fuzz toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' fuzz/rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "::error::Could not parse channel from fuzz/rust-toolchain.toml"
+            exit 1
+          fi
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - if: steps.select.outputs.run == 'true'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - if: steps.select.outputs.run == 'true'
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-fuzz
+      - if: steps.select.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "fuzz -> target"
+          shared-key: fuzz-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.select.outputs.run == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/.cache-corpus/${{ matrix.arch }}-${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.arch }}-${{ matrix.target }}-
+      - if: steps.select.outputs.run == 'true'
+        name: Fuzz ${{ matrix.target }} (${{ matrix.arch }})
+        id: fuzz
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DURATION_INPUT: ${{ inputs.duration_seconds || '' }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          TARGET_TRIPLE: ${{ matrix.target_triple }}
+          FUZZ_AGE_PUBLIC_KEY: ${{ vars.FUZZ_AGE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$DURATION_INPUT" ]]; then
+            duration="$DURATION_INPUT"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            duration="60"
+          else
+            duration="600"
+          fi
+          if ! [[ "$duration" =~ ^[1-9][0-9]*$ ]] || (( duration > 1800 )); then
+            echo "::error::duration_seconds must be an integer between 1 and 1800"
+            exit 1
+          fi
+
+          cache_dir="fuzz/.cache-corpus/${ARCH}-${TARGET}"
+          mkdir -p "$cache_dir"
+          work_dir="$RUNNER_TEMP/fuzz-private-${TARGET}-${ARCH}"
+          enc_dir="$RUNNER_TEMP/fuzz-encrypted-${TARGET}-${ARCH}"
+          mkdir -p "$work_dir" "$enc_dir"
+
+          # Build first so compiler errors remain visible if the harness fails to compile.
+          cargo fuzz build "$TARGET" --target "$TARGET_TRIPLE"
+
+          # Redirect fuzz execution output to a private log so ASan crash reports and
+          # failing bytes never appear in public workflow logs.
+          set +e
+          cargo fuzz run "$TARGET" --target "$TARGET_TRIPLE" \
+            "$cache_dir" "fuzz/corpus/$TARGET" -- \
+            -fork=4 -max_total_time="$duration" -timeout=5 \
+            -rss_limit_mb=1024 -malloc_limit_mb=512 -max_len=65536 \
+            > "$work_dir/fuzz-run.log" 2>&1
+          rc=$?
+          set -e
+
+          if (( rc == 0 )); then
+            grep -E '^(INFO: seed corpus|#[0-9]+[[:space:]]+DONE|stat::)' "$work_dir/fuzz-run.log" | tail -n 10 || true
+            rm -rf "$work_dir"
+            exit 0
+          fi
+
+          # Never print crash details, inputs, or ASan reports to public logs.
+          echo "::error::${TARGET} (${ARCH}): crash found"
+          if [[ -z "$FUZZ_AGE_PUBLIC_KEY" ]]; then
+            echo "::error::${TARGET} (${ARCH}): vars.FUZZ_AGE_PUBLIC_KEY is unset; refusing to upload unencrypted crash artifacts"
+            rm -rf "$work_dir" "fuzz/artifacts/$TARGET"
+            exit 1
+          fi
+
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends age >/dev/null
+          bundle_items=("$work_dir/fuzz-run.log")
+          if [[ -d "fuzz/artifacts/$TARGET" ]]; then
+            bundle_items+=("fuzz/artifacts/$TARGET")
+          fi
+          tar -czf - "${bundle_items[@]}" \
+            | age -r "$FUZZ_AGE_PUBLIC_KEY" -o "$enc_dir/crash-${TARGET}-${ARCH}.tar.gz.age"
+          rm -rf "$work_dir" "fuzz/artifacts/$TARGET"
+          echo "encrypted=true" >> "$GITHUB_OUTPUT"
+          exit 1
+      - if: failure() && steps.select.outputs.run == 'true' && steps.fuzz.outputs.encrypted == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/fuzz-encrypted-${{ matrix.target }}-${{ matrix.arch }}/crash-${{ matrix.target }}-${{ matrix.arch }}.tar.gz.age
+          retention-days: 30
+          if-no-files-found: error

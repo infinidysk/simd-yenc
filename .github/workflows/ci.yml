@@ -38,6 +38,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --features fuzz --all-targets -- -D warnings
       # The kernels of this runner's CPU (NEON on arm64, up to AVX-512 VBMI2 on x86_64).
       # `--nocapture` prints the kernels that were tested.
       - run: cargo test --locked -- --nocapture
@@ -86,6 +87,56 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo publish --locked --dry-run
+
+  fuzz-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-26.04
+            target_triple: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read pinned fuzz toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' fuzz/rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "::error::Could not parse channel from fuzz/rust-toolchain.toml"
+            exit 1
+          fi
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "fuzz -> target"
+          shared-key: fuzz-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check fuzz target formatting
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Build fuzz targets
+        env:
+          TARGET_TRIPLE: ${{ matrix.target_triple }}
+        run: cargo fuzz build --target "$TARGET_TRIPLE"
+      - name: Replay committed seed corpora
+        env:
+          TARGET_TRIPLE: ${{ matrix.target_triple }}
+        run: |
+          set -euo pipefail
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target "$TARGET_TRIPLE" -- -runs=0
+          done
 
   # Runs the tests on older and newer Intel CPU models in Intel SDE. Each model must pick
   # the kernel it is paired with, and every kernel it supports must match the reference.
