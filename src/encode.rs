@@ -93,10 +93,25 @@ impl Eq for Supported {}
     allow(dead_code) // Called by parity tests on aarch64; `best` returns NEON directly.
 )]
 pub(crate) fn available() -> Vec<(&'static str, Supported)> {
+    available_filtered(true)
+}
+
+/// Every encoder kernel the host CPU's instruction set supports, without production
+/// performance exclusions (such as `slow_shuffle`).
+#[cfg(feature = "fuzz")]
+pub(crate) fn available_all() -> Vec<(&'static str, Supported)> {
+    available_filtered(false)
+}
+
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code) // Called by `available` (parity tests) and `available_all` (`fuzz` feature).
+)]
+fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Supported)> {
     #[cfg(target_arch = "x86_64")]
     let found = {
         use std::arch::is_x86_feature_detected as has;
-        let fast_shuffle = has!("ssse3") && !crate::x86::slow_shuffle();
+        let shuffle_ok = has!("ssse3") && (!apply_perf_exclusions || !crate::x86::slow_shuffle());
         let kernels = [
             (
                 "vbmi2",
@@ -123,10 +138,10 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
             ),
             (
                 "ssse3-popcnt",
-                fast_shuffle && has!("popcnt"),
+                shuffle_ok && has!("popcnt"),
                 &crate::encode_x86::SSSE3_POPCNT,
             ),
-            ("ssse3", fast_shuffle, &crate::encode_x86::SSSE3),
+            ("ssse3", shuffle_ok, &crate::encode_x86::SSSE3),
             // Every `x86_64` CPU has SSE2.
             ("sse2", true, &crate::encode_x86::SSE2),
         ];
@@ -137,10 +152,16 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
             .collect()
     };
     #[cfg(target_arch = "aarch64")]
-    // NEON is part of the aarch64 base architecture.
-    let found = vec![("neon", Supported(&crate::encode_neon::NEON))];
+    let found = {
+        let _ = apply_perf_exclusions;
+        // NEON is part of the aarch64 base architecture.
+        vec![("neon", Supported(&crate::encode_neon::NEON))]
+    };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let found = Vec::new();
+    let found = {
+        let _ = apply_perf_exclusions;
+        Vec::new()
+    };
     found
 }
 

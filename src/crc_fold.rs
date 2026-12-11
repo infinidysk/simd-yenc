@@ -42,13 +42,21 @@ pub(crate) fn select() -> Option<fn(u32, &[u8]) -> u32> {
     (!keep_crc32fast).then_some(entry)
 }
 
+/// Returns the fold-loop CRC-32 entry point whenever the CPU supports `pclmulqdq` + `sse2`
+/// (even when `vpclmulqdq` or `crc32fast` would win by default), so fuzzing exercises it
+/// on every x86-64 runner.
+#[cfg(feature = "fuzz")]
+pub(crate) fn available() -> Option<(&'static str, crate::CrcFn)> {
+    (has!("pclmulqdq") && has!("sse2")).then_some(("crc_fold", entry))
+}
+
 /// Entry point stored in the crate-wide CRC dispatch pointer.
 fn entry(crc: u32, data: &[u8]) -> u32 {
     if data.len() < MIN {
         return crc32fast_crc(crc, data);
     }
-    // SAFETY: `select` only returns `entry` when the CPU has `pclmulqdq` and `sse2`, and
-    // `data.len() >= MIN`.
+    // SAFETY: `select` and `available` only return `entry` when the CPU has `pclmulqdq` and
+    // `sse2`, and `data.len() >= MIN`.
     unsafe { fold_long(crc, data) }
 }
 

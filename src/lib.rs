@@ -167,6 +167,68 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     func(crc, data)
 }
 
+#[cfg(feature = "fuzz")]
+pub(crate) type CrcFn = fn(u32, &[u8]) -> u32;
+
+/// Internal hooks for fuzzing every SIMD kernel supported by the host CPU.
+/// Not part of the public API and subject to change without notice.
+#[doc(hidden)]
+#[cfg(feature = "fuzz")]
+pub mod fuzz_hooks {
+    use crate::{CrcFn, DecodeEnd, DecoderState, block, encode};
+
+    #[derive(Clone, Copy)]
+    pub struct DecodeKernel(block::Supported);
+
+    #[derive(Clone, Copy)]
+    pub struct EncodeKernel(encode::Supported);
+
+    pub fn decode_kernels() -> Vec<(&'static str, DecodeKernel)> {
+        block::available_all()
+            .into_iter()
+            .map(|(name, kernel)| (name, DecodeKernel(kernel)))
+            .collect()
+    }
+
+    pub fn decode_incremental_with(
+        kernel: Option<DecodeKernel>,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        state: &mut DecoderState,
+    ) -> (usize, DecodeEnd) {
+        block::decode_incremental(kernel.map(|k| k.0), src, dst, state)
+    }
+
+    pub fn encode_kernels() -> Vec<(&'static str, EncodeKernel)> {
+        encode::available_all()
+            .into_iter()
+            .map(|(name, kernel)| (name, EncodeKernel(kernel)))
+            .collect()
+    }
+
+    pub fn encode_into_with(
+        kernel: Option<EncodeKernel>,
+        src: &[u8],
+        line_size: u16,
+        dst: &mut Vec<u8>,
+    ) {
+        encode::encode_into(kernel.map(|k| k.0), src, line_size, dst);
+    }
+
+    pub fn crc32_kernels() -> Vec<(&'static str, CrcFn)> {
+        let mut out: Vec<(&'static str, CrcFn)> = vec![("default", crate::crc32)];
+        #[cfg(target_arch = "aarch64")]
+        if let Some(entry) = crate::crc_chain::available() {
+            out.push(entry);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(entry) = crate::crc_fold::available() {
+            out.push(entry);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

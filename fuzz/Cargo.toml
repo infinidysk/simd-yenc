@@ -1,0 +1,36 @@
+[package]
+name = "simd-yenc-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+crc32fast = "1.5.2"
+libfuzzer-sys = "0.4"
+simd-yenc = { path = "..", features = ["fuzz"] }
+
+[[bin]]
+name = "decode_incremental"
+path = "fuzz_targets/decode_incremental.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode_roundtrip"
+path = "fuzz_targets/encode_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crc32"
+path = "fuzz_targets/crc32.rs"
+test = false
+doc = false
+bench = false

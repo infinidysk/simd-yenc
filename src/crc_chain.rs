@@ -20,9 +20,16 @@ pub(crate) fn select() -> Option<fn(u32, &[u8]) -> u32> {
     (has!("crc") && !has!("aes")).then_some(entry)
 }
 
+/// Returns the one-chain CRC-32 entry point whenever the CPU supports `crc` (even when
+/// `PMULL` would win by default), so fuzzing exercises it on every arm64 runner.
+#[cfg(feature = "fuzz")]
+pub(crate) fn available() -> Option<(&'static str, crate::CrcFn)> {
+    has!("crc").then_some(("crc_chain", entry))
+}
+
 /// Entry point stored in the crate-wide CRC dispatch pointer.
 fn entry(crc: u32, data: &[u8]) -> u32 {
-    // SAFETY: `select` only returns `entry` when the CPU has the `crc` feature.
+    // SAFETY: `select` and `available` only return `entry` when the CPU has the `crc` feature.
     unsafe { chain(crc, data) }
 }
 
