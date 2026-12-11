@@ -13,6 +13,11 @@ include = ["/src", "/LICENSE", "/README.md"]
 
 # Standalone: this crate is the workspace root.
 [workspace]
+exclude = ["fuzz"]
+
+[features]
+# Internal hook for fuzzing every supported SIMD kernel; not part of the stable API.
+fuzz = []
 
 [dependencies]
 crc32fast = "1.5.2"
