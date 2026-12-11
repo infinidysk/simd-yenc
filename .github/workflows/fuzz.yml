@@ -154,18 +154,20 @@ jobs:
           cargo fuzz build "$TARGET" --target "$TARGET_TRIPLE"
 
           # Redirect fuzz execution output to a private log so ASan crash reports and
-          # failing bytes never appear in public workflow logs.
+          # failing bytes never appear in public workflow logs. Disable fork-mode
+          # timeout/OOM ignoring so resource-limit failures always trip encrypted capture.
           set +e
           cargo fuzz run "$TARGET" --target "$TARGET_TRIPLE" \
             "$cache_dir" "fuzz/corpus/$TARGET" -- \
-            -fork=4 -max_total_time="$duration" -timeout=5 \
+            -fork=4 -ignore_timeouts=0 -ignore_ooms=0 \
+            -max_total_time="$duration" -timeout=5 \
             -rss_limit_mb=1024 -malloc_limit_mb=512 -max_len=65536 \
             > "$work_dir/fuzz-run.log" 2>&1
           rc=$?
           set -e
 
           if (( rc == 0 )); then
-            grep -E '^(INFO: seed corpus|#[0-9]+[[:space:]]+DONE|stat::)' "$work_dir/fuzz-run.log" | tail -n 10 || true
+            grep -E '^(INFO: (-fork=|fuzzed for|exiting:)|#[0-9]+: cov: )' "$work_dir/fuzz-run.log" | tail -n 10 || true
             rm -rf "$work_dir"
             exit 0
           fi
