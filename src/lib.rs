@@ -184,7 +184,7 @@ pub mod fuzz_hooks {
     pub struct EncodeKernel(encode::Supported);
 
     pub fn decode_kernels() -> Vec<(&'static str, DecodeKernel)> {
-        block::available()
+        block::available_all()
             .into_iter()
             .map(|(name, kernel)| (name, DecodeKernel(kernel)))
             .collect()
@@ -200,7 +200,7 @@ pub mod fuzz_hooks {
     }
 
     pub fn encode_kernels() -> Vec<(&'static str, EncodeKernel)> {
-        encode::available()
+        encode::available_all()
             .into_iter()
             .map(|(name, kernel)| (name, EncodeKernel(kernel)))
             .collect()
