@@ -4,6 +4,9 @@ use libfuzzer_sys::fuzz_target;
 use simd_yenc::fuzz_hooks::{DecodeKernel, decode_incremental_with, decode_kernels};
 use simd_yenc::{DecodeEnd, DecoderState, decode};
 
+const BLOCK: usize = 64;
+const PREFIX: &[u8] = b"prefix!";
+
 const INIT_PREFIXES: &[&[u8]] = &[
     b"", b"=", b"\r", b"\n", b"\r\n", b"\r\n.", b"\r\n=", b"\r\n.\r", b"a", b"a=", b"a\r",
     b"a\r\n", b"a\r\n.", b"a\r\n=",
@@ -34,6 +37,22 @@ fn step_capacity(mode: u8, remaining: usize) -> usize {
     }
 }
 
+fn dst_prefix(mode: u8) -> &'static [u8] {
+    let len = usize::from(mode / 10) % (PREFIX.len() + 1);
+    &PREFIX[..len]
+}
+
+fn prepare_step_buf(step_buf: &mut Vec<u8>, prefix: &[u8], cap: usize) -> usize {
+    let needed_cap = prefix.len().saturating_add(cap);
+    if step_buf.capacity() != needed_cap {
+        *step_buf = Vec::with_capacity(needed_cap);
+        step_buf.extend_from_slice(prefix);
+    } else {
+        step_buf.truncate(prefix.len());
+    }
+    needed_cap
+}
+
 /// Runs `decode_incremental_with` on exact-size heap allocations so ASan catches
 /// any SIMD over-read or over-write past `src` or `dst.capacity()`.
 fn run_whole(
@@ -43,8 +62,10 @@ fn run_whole(
     cap_mode: u8,
 ) -> (Vec<u8>, usize, DecodeEnd, DecoderState) {
     let exact_src: Box<[u8]> = payload.into();
+    let prefix = dst_prefix(cap_mode);
     let mut state = init;
     let mut out = Vec::new();
+    let mut step_buf = Vec::new();
     let mut pos = 0usize;
 
     // Exercise 0 spare capacity at start without writing past capacity.
@@ -56,10 +77,17 @@ fn run_whole(
     loop {
         let rem = exact_src.len() - pos;
         let cap = step_capacity(cap_mode, rem);
-        out.reserve_exact(cap);
+        let needed_cap = prepare_step_buf(&mut step_buf, prefix, cap);
         let tail = &exact_src[pos..];
-        let (used, end) = decode_incremental_with(kernel, tail, &mut out, &mut state);
+        let (used, end) = decode_incremental_with(kernel, tail, &mut step_buf, &mut state);
+        assert_eq!(step_buf.capacity(), needed_cap, "kernel reallocated dst");
+        assert_eq!(
+            &step_buf[..prefix.len()],
+            prefix,
+            "kernel clobbered dst prefix"
+        );
         assert!(used <= tail.len(), "kernel consumed past src len");
+        out.extend_from_slice(&step_buf[prefix.len()..]);
         pos += used;
         if end != DecodeEnd::None || pos >= exact_src.len() {
             return (out, pos, end, state);
@@ -75,21 +103,37 @@ fn run_chunked(
     init: DecoderState,
     cap_mode: u8,
 ) -> (Vec<u8>, usize, DecodeEnd, DecoderState) {
+    let prefix = dst_prefix(cap_mode);
     let mut state = init;
     let mut out = Vec::new();
+    let mut step_buf = Vec::new();
+    let mut exact_chunk = Vec::new();
     let mut pos = 0usize;
 
     while pos < payload.len() {
         let slice_end = pos.saturating_add(chunk_size).min(payload.len());
-        let exact_chunk: Box<[u8]> = payload[pos..slice_end].into();
+        let chunk_len = slice_end - pos;
+        if exact_chunk.capacity() != chunk_len {
+            exact_chunk = Vec::with_capacity(chunk_len);
+        }
+        exact_chunk.clear();
+        exact_chunk.extend_from_slice(&payload[pos..slice_end]);
+
         let mut off = 0usize;
         while off < exact_chunk.len() {
             let rem = exact_chunk.len() - off;
             let cap = step_capacity(cap_mode, rem);
-            out.reserve_exact(cap);
+            let needed_cap = prepare_step_buf(&mut step_buf, prefix, cap);
             let sub = &exact_chunk[off..];
-            let (used, end) = decode_incremental_with(kernel, sub, &mut out, &mut state);
+            let (used, end) = decode_incremental_with(kernel, sub, &mut step_buf, &mut state);
+            assert_eq!(step_buf.capacity(), needed_cap, "kernel reallocated dst");
+            assert_eq!(
+                &step_buf[..prefix.len()],
+                prefix,
+                "kernel clobbered dst prefix"
+            );
             assert!(used <= sub.len(), "kernel consumed past chunk len");
+            out.extend_from_slice(&step_buf[prefix.len()..]);
             off += used;
             pos += used;
             if end != DecodeEnd::None {
@@ -121,17 +165,24 @@ fuzz_target!(|data: &[u8]| {
         "scalar whole vs chunked({chunk_size}) diverged"
     );
 
-    for (name, kernel) in decode_kernels() {
-        let simd_whole = run_whole(Some(kernel), payload, init, cap_mode);
-        assert_eq!(
-            simd_whole, scalar_whole,
-            "kernel {name} whole diverged from scalar"
-        );
-        let simd_chunked = run_chunked(Some(kernel), payload, chunk_size, init, cap_mode);
-        assert_eq!(
-            simd_chunked, scalar_whole,
-            "kernel {name} chunked({chunk_size}) diverged from scalar"
-        );
+    // `block::decode_incremental` caps input to spare output capacity and delegates
+    // calls below `BLOCK` bytes straight to scalar, so per-kernel passes would only
+    // repeat scalar work when every step is smaller than `BLOCK`.
+    if step_capacity(cap_mode, payload.len()) >= BLOCK {
+        for (name, kernel) in decode_kernels() {
+            let simd_whole = run_whole(Some(kernel), payload, init, cap_mode);
+            assert_eq!(
+                simd_whole, scalar_whole,
+                "kernel {name} whole diverged from scalar"
+            );
+            if chunk_size >= BLOCK {
+                let simd_chunked = run_chunked(Some(kernel), payload, chunk_size, init, cap_mode);
+                assert_eq!(
+                    simd_chunked, scalar_whole,
+                    "kernel {name} chunked({chunk_size}) diverged from scalar"
+                );
+            }
+        }
     }
 
     // Exercise public decode_incremental dispatcher on exact-size allocation.

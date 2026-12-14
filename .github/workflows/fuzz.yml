@@ -172,8 +172,20 @@ jobs:
             exit 0
           fi
 
-          # Never print crash details, inputs, or ASan reports to public logs.
-          echo "::error::${TARGET} (${ARCH}): crash found"
+          # Never print crash details, inputs, or ASan reports to public logs;
+          # emit only a coarse failure class (crash > oom > timeout > other).
+          failure_class="other"
+          if grep -Eq 'oom/timeout/crash: [0-9]+/[0-9]+/[1-9]|^ERROR: libFuzzer: deadly signal|^==[0-9]+==ERROR: (AddressSanitizer|libFuzzer):|^SUMMARY: (AddressSanitizer|libFuzzer|UndefinedBehaviorSanitizer):|^thread .* panicked at ' "$work_dir/fuzz-run.log" \
+            || compgen -G "fuzz/artifacts/$TARGET/crash-*" >/dev/null; then
+            failure_class="crash"
+          elif grep -Eq 'oom/timeout/crash: [1-9][0-9]*/|^ERROR: libFuzzer: out-of-memory' "$work_dir/fuzz-run.log" \
+            || compgen -G "fuzz/artifacts/$TARGET/oom-*" >/dev/null; then
+            failure_class="oom"
+          elif grep -Eq 'oom/timeout/crash: [0-9]+/[1-9][0-9]*/|^ERROR: libFuzzer: timeout' "$work_dir/fuzz-run.log" \
+            || compgen -G "fuzz/artifacts/$TARGET/timeout-*" >/dev/null; then
+            failure_class="timeout"
+          fi
+          echo "::error::${TARGET} (${ARCH}): fuzzing failed (class=${failure_class}, exit=${rc})"
           if [[ -z "$FUZZ_AGE_PUBLIC_KEY" ]]; then
             echo "::error::${TARGET} (${ARCH}): vars.FUZZ_AGE_PUBLIC_KEY is unset; refusing to upload unencrypted crash artifacts"
             rm -rf "$work_dir" "fuzz/artifacts/$TARGET"
