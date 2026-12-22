@@ -13,6 +13,8 @@ use crate::block::{BLOCK, Kernel, Lut, NEED, stuffed_dots};
 pub(crate) static NEON: Kernel = Kernel {
     blocks,
     tail,
+    plain_blocks,
+    plain_tail,
     table: true,
 };
 
@@ -186,18 +188,59 @@ unsafe fn blocks(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, 
     )
 }
 
+/// See [`Kernel::plain_blocks`]. Adaptive dense/sparse NEON decoder for `raw = false`.
+#[target_feature(enable = "neon")]
+unsafe fn plain_blocks(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
+    let mut cur = Cursor {
+        pos: 0,
+        out: dst,
+        esc: false,
+        carry_break: 0,
+        carry_pair: 0,
+    };
+    let mut sparse = false;
+    let (mut seen, mut written, mut window) = (0, 0, FIRST_WINDOW);
+    while cur.pos + BLOCK <= len {
+        let (from, from_out) = (cur.pos, cur.out);
+        let limit = len.min(from + (window - seen / BLOCK) * BLOCK);
+        // SAFETY: `limit <= len`, `cur.pos + BLOCK <= limit`, and output never exceeds input.
+        unsafe {
+            if sparse {
+                plain_blocks_sparse(src, limit, lut, &mut cur);
+            } else {
+                plain_blocks_dense(src, limit, lut, &mut cur);
+            }
+        }
+        // SAFETY: `cur.out` only moved forward inside `dst`.
+        written += unsafe { cur.out.offset_from_unsigned(from_out) };
+        seen += cur.pos - from;
+        if seen >= window * BLOCK {
+            sparse = (seen - written) * SPARSE_BELOW < seen;
+            (seen, written, window) = (0, 0, WINDOW);
+        }
+    }
+    (
+        cur.pos,
+        // SAFETY: `cur.out` started at `dst` and only moved forward inside the same buffer.
+        unsafe { cur.out.offset_from_unsigned(dst) },
+        cur.esc,
+    )
+}
+
 /// Generates the dense (`$check_plain = false`) and sparse (`$check_plain = true`) NEON
-/// block loops as separate `#[inline(never)]` functions.
+/// block loops for both `raw = true` (`$raw = true`) and `raw = false` (`$raw = false`)
+/// as separate `#[inline(never)]` functions.
 macro_rules! neon_loop {
-    ($name:ident, $check_plain:literal) => {
-        /// Decodes whole blocks from `cur.pos` while `pos + NEED <= len`. Returns `true` if
-        /// stopped early at a block that scalar code must decide.
+    ($name:ident, $check_plain:literal, $raw:literal) => {
+        /// Decodes whole blocks from `cur.pos` while enough input remains. Returns `true` if
+        /// stopped early at a block that scalar code must decide (only possible when `$raw`).
         ///
         /// SAFETY: `src` is readable for `len` bytes, `cur.out` is writable for remaining
         /// input, and `lut` is the compaction table.
         #[inline(never)]
         #[target_feature(enable = "neon")]
         unsafe fn $name(src: *const u8, len: usize, lut: Lut, cur: &mut Cursor) -> bool {
+            const MIN_REM: usize = if $raw { NEED } else { BLOCK };
             let bits = load16(&BITS);
             let crlf = load16(&CRLF);
             let (v42, v106, veq) = (vdupq_n_u8(42), vdupq_n_u8(106), vdupq_n_u8(b'='));
@@ -216,11 +259,12 @@ macro_rules! neon_loop {
                 };
             }
             let mut stopped = false;
-            'blocks: while pos + NEED <= len {
-                // SAFETY: `pos + NEED <= len` guarantees the 64-byte block and its
-                // look-ahead byte; every line-start candidate has two readable bytes before
-                // it (`at >= 2` when `pos == 0` because `carry_break` and `carry_pair` are
-                // zero). Output never exceeds input, so stores stay inside `dst`.
+            'blocks: while pos + MIN_REM <= len {
+                // SAFETY: `pos + MIN_REM <= len` guarantees the 64-byte block (and, when
+                // `$raw`, its look-ahead byte); every line-start candidate in `$raw` mode has
+                // two readable bytes before it (`at >= 2` when `pos == 0` because
+                // `carry_break` and `carry_pair` are zero). Output never exceeds input, so
+                // stores stay inside `dst`.
                 unsafe {
                     let block = src.add(pos);
                     let a = vld1q_u8(block);
@@ -238,14 +282,16 @@ macro_rules! neon_loop {
                     let sp_d = vqtbx1q_u8(eq_d, crlf, d);
                     if $check_plain
                         && !esc
-                        && carry_pair == 0
+                        && (!$raw || carry_pair == 0)
                         && vmaxvq_u8(vorrq_u8(vorrq_u8(sp_a, sp_b), vorrq_u8(sp_c, sp_d))) == 0
                     {
                         vst1q_u8(out, vsubq_u8(a, v42));
                         vst1q_u8(out.add(16), vsubq_u8(b, v42));
                         vst1q_u8(out.add(32), vsubq_u8(c, v42));
                         vst1q_u8(out.add(48), vsubq_u8(d, v42));
-                        carry_break = 0;
+                        if $raw {
+                            carry_break = 0;
+                        }
                         out = out.add(BLOCK);
                         pos += BLOCK;
                         continue;
@@ -257,30 +303,35 @@ macro_rules! neon_loop {
                     let lanes = vreinterpretq_u64_u8(combined);
                     let mut mask = vgetq_lane_u64::<0>(lanes);
                     let mask_eq = vgetq_lane_u64::<1>(lanes);
-                    let breaks = mask & !mask_eq;
-                    let pairs = breaks & ((breaks << 1) | carry_break);
-                    let mut starts = (pairs << 1) | carry_pair;
-                    let mut dots = 0u64;
-                    while starts != 0 {
-                        let at = starts.trailing_zeros() as usize;
-                        let here = block.add(at);
-                        let first = *here;
-                        if first == b'.' {
-                            if *here.sub(2) == b'\r' && *here.sub(1) == b'\n' {
-                                if matches!(*here.add(1), b'\r' | b'=') {
-                                    stopped = true;
-                                    break 'blocks;
+                    let dots = if $raw {
+                        let breaks = mask & !mask_eq;
+                        let pairs = breaks & ((breaks << 1) | carry_break);
+                        let mut starts = (pairs << 1) | carry_pair;
+                        let mut dots = 0u64;
+                        while starts != 0 {
+                            let at = starts.trailing_zeros() as usize;
+                            let here = block.add(at);
+                            let first = *here;
+                            if first == b'.' {
+                                if *here.sub(2) == b'\r' && *here.sub(1) == b'\n' {
+                                    if matches!(*here.add(1), b'\r' | b'=') {
+                                        stopped = true;
+                                        break 'blocks;
+                                    }
+                                    dots |= 1u64 << at;
                                 }
-                                dots |= 1u64 << at;
+                            } else if first == b'=' && *here.add(1) == b'y' {
+                                stopped = true;
+                                break 'blocks;
                             }
-                        } else if first == b'=' && *here.add(1) == b'y' {
-                            stopped = true;
-                            break 'blocks;
+                            starts &= starts - 1;
                         }
-                        starts &= starts - 1;
-                    }
-                    carry_break = breaks >> 63;
-                    carry_pair = pairs >> 63;
+                        carry_break = breaks >> 63;
+                        carry_pair = pairs >> 63;
+                        dots
+                    } else {
+                        0
+                    };
                     let shifted = (mask_eq << 1) | u64::from(esc);
                     if mask & shifted != 0 {
                         (out, esc) =
@@ -298,7 +349,7 @@ macro_rules! neon_loop {
                     esc = mask_eq >> 63 != 0;
                     let mut deleted =
                         vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vget_low_u8(combined))));
-                    if dots != 0 {
+                    if $raw && dots != 0 {
                         mask |= dots;
                         deleted = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(
                             vreinterpret_u8_u64(vdup_n_u64(mask)),
@@ -318,13 +369,40 @@ macro_rules! neon_loop {
     };
 }
 
-neon_loop!(blocks_dense, false);
-neon_loop!(blocks_sparse, true);
+neon_loop!(blocks_dense, false, true);
+neon_loop!(blocks_sparse, true, true);
+neon_loop!(plain_blocks_dense, false, false);
+neon_loop!(plain_blocks_sparse, true, false);
 
 /// See [`Kernel::tail`].
 #[inline(never)]
 #[target_feature(enable = "neon")]
 unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option<(usize, bool)> {
+    // SAFETY: forwarded from caller.
+    unsafe { tail_impl::<true>(window, skip, dst, lut) }
+}
+
+/// See [`Kernel::plain_tail`].
+#[inline(never)]
+#[target_feature(enable = "neon")]
+unsafe fn plain_tail(
+    window: *const u8,
+    skip: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> Option<(usize, bool)> {
+    // SAFETY: forwarded from caller.
+    unsafe { tail_impl::<false>(window, skip, dst, lut) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn tail_impl<const RAW: bool>(
+    window: *const u8,
+    skip: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> Option<(usize, bool)> {
     let bits = load16(&BITS);
     let crlf = load16(&CRLF);
     let (v42, v106, veq) = (vdupq_n_u8(42), vdupq_n_u8(106), vdupq_n_u8(b'='));
@@ -345,14 +423,18 @@ unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option
     let mask = vgetq_lane_u64::<0>(lanes) & live;
     let full_eq = vgetq_lane_u64::<1>(lanes);
     let mask_eq = full_eq & live;
-    let breaks = mask & !mask_eq;
-    let starts = (breaks & (breaks << 1)) << 1;
-    let dots = if starts == 0 {
-        0
+    let dots = if RAW {
+        let breaks = mask & !mask_eq;
+        let starts = (breaks & (breaks << 1)) << 1;
+        if starts == 0 {
+            0
+        } else {
+            // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside
+            // the window with two window bytes before it. The window ends where the call ends.
+            unsafe { stuffed_dots(window, starts, true) }?
+        }
     } else {
-        // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside the
-        // window with two window bytes before it. The window ends where the call ends.
-        unsafe { stuffed_dots(window, starts, true) }?
+        0
     };
     // Deleting the skipped bytes too leaves only the tail's output. Each group's store
     // then ends inside the tail's length, or inside 16 bytes for a shorter tail.

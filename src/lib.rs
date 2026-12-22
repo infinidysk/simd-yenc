@@ -1,10 +1,12 @@
 //! Fast yEnc decoding, yEnc encoding and CRC-32.
 //!
-//! - [`decode_incremental`] is the fast decoder. It picks a SIMD kernel for the CPU at run
-//!   time: AVX-512 VBMI2, AVX2, AVX, SSSE3 or SSE2 on x86-64, NEON on arm64, and scalar code
-//!   on other targets. It reads a dot-stuffed NNTP article body and stops at the `=yend`
-//!   line or the NNTP terminator.
-//! - [`decode`] is a scalar decoder for any chunk of yEnc data, with or without dot-stuffing.
+//! - [`decode_incremental`] is the fast incremental decoder. It picks a SIMD kernel for the
+//!   CPU at run time: AVX-512 VBMI2, AVX2, AVX, SSSE3 or SSE2 on x86-64, NEON on arm64, and
+//!   scalar code on other targets. It reads a dot-stuffed NNTP article body and stops at the
+//!   `=yend` line or the NNTP terminator.
+//! - [`decode`] decodes any chunk of yEnc data, with or without dot-stuffing, without
+//!   stopping at end markers. It uses the fastest SIMD kernel on x86-64 and arm64, with a
+//!   SWAR scalar fallback for short inputs and other targets.
 //! - [`encode`] and [`encode_into`] encode data as yEnc body lines with the fastest SIMD
 //!   kernel for the CPU (AVX-512 VBMI2, AVX2, AVX, SSSE3 or SSE2 on x86-64, NEON on arm64,
 //!   and scalar code on other targets).
@@ -54,7 +56,7 @@ mod encode_x86;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod guard_tests;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 #[cfg(test)]
 mod parity;
@@ -70,11 +72,15 @@ pub struct DecoderState(i32);
 
 /// Decodes yEnc data from `src` into `dst` and returns the number of bytes written.
 ///
-/// This decoder is scalar. On x86-64 and arm64, [`decode_incremental`] is much faster
-/// for whole article bodies.
+/// Picks the fastest SIMD kernel for the CPU at run time on x86-64 and arm64, and falls
+/// back to a SWAR scalar loop for short inputs and other targets. Unlike
+/// [`decode_incremental`], this does not stop at `=y` control lines or the NNTP terminator.
 ///
 /// With `raw`, NNTP dot-stuffing is undone too. `state` carries escape and
 /// line-start context so a body can be decoded in arbitrary chunks.
+///
+/// Bytes in `dst[written..src.len()]` may be overwritten with unspecified values during
+/// decoding; bytes at or past `src.len()` are never touched.
 ///
 /// For rapidyenc parity, one malformed-input quirk is kept when `raw` is `true`: if a
 /// chunk is only `b"\r"` or `b"\r\n"` immediately after a carried escape, the escaped CR
@@ -84,8 +90,7 @@ pub struct DecoderState(i32);
 ///
 /// If `dst` is shorter than `src` (decoded output never exceeds the input).
 pub fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderState) -> usize {
-    assert!(dst.len() >= src.len(), "yEnc decode buffer too small");
-    scalar::decode(raw, src, dst, state)
+    block::decode(block::best(), raw, src, dst, state)
 }
 
 /// Where [`decode_incremental`] stopped.
@@ -214,6 +219,16 @@ pub mod fuzz_hooks {
         state: &mut DecoderState,
     ) -> (usize, DecodeEnd) {
         block::decode_incremental(kernel.map(|k| k.0), src, dst, state)
+    }
+
+    pub fn decode_with(
+        kernel: Option<DecodeKernel>,
+        raw: bool,
+        src: &[u8],
+        dst: &mut [u8],
+        state: &mut DecoderState,
+    ) -> usize {
+        block::decode(kernel.map(|k| k.0), raw, src, dst, state)
     }
 
     pub fn encode_kernels() -> Vec<(&'static str, EncodeKernel)> {

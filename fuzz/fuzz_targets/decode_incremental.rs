@@ -4,7 +4,7 @@ mod common;
 
 use common::{AlignedTailBuf, chunk_plan, head_offset};
 use libfuzzer_sys::fuzz_target;
-use simd_yenc::fuzz_hooks::{DecodeKernel, decode_incremental_with, decode_kernels};
+use simd_yenc::fuzz_hooks::{DecodeKernel, decode_incremental_with, decode_kernels, decode_with};
 use simd_yenc::{DecodeEnd, DecoderState, decode};
 
 const BLOCK: usize = 64;
@@ -215,33 +215,105 @@ fuzz_target!(|data: &[u8]| {
     let (pub_used, pub_end) = simd_yenc::decode_incremental(src, &mut pub_out, &mut pub_state);
     assert_eq!((pub_out, pub_used, pub_end, pub_state), scalar_whole);
 
-    // Exercise scalar `decode(false, ...)` whole vs chunked and `decode(true, ...)` whole.
-    let mut plain_whole = vec![0u8; src.len()];
-    let mut plain_state = init;
-    let n_whole = decode(false, src, &mut plain_whole, &mut plain_state);
-    plain_whole.truncate(n_whole);
+    // Exercise `decode(false, ...)` and `decode(true, ...)` across scalar, every SIMD
+    // kernel, and the public dispatcher on exact-end aligned buffers.
+    for raw in [false, true] {
+        let mut scalar_buf = vec![0u8; src.len()];
+        let mut scalar_state = init;
+        let n_scalar = decode_with(None, raw, src, &mut scalar_buf, &mut scalar_state);
+        scalar_buf.truncate(n_scalar);
 
-    if chunks.len() > 1 {
-        let mut plain_chunked = vec![0u8; src.len()];
-        let mut chunk_state = init;
-        let mut pos = 0usize;
-        let mut written = 0usize;
-        for &chunk_len in &chunks {
-            let n = decode(
-                false,
-                &src[pos..pos + chunk_len],
-                &mut plain_chunked[written..],
-                &mut chunk_state,
-            );
-            pos += chunk_len;
-            written += n;
+        let mut pub_buf = vec![0u8; src.len()];
+        let mut pub_decode_state = init;
+        let n_pub = decode(raw, src, &mut pub_buf, &mut pub_decode_state);
+        pub_buf.truncate(n_pub);
+        assert_eq!(
+            (&pub_buf, pub_decode_state),
+            (&scalar_buf, scalar_state),
+            "public decode(raw={raw}) diverged from scalar"
+        );
+
+        let mut scalar_chunked = Vec::new();
+        let mut scalar_chunk_state = init;
+        if !chunk_bufs.is_empty() {
+            scalar_chunked.resize(src.len(), 0);
+            let mut written = 0usize;
+            for chunk_buf in &chunk_bufs {
+                let chunk = chunk_buf.as_slice();
+                let n = decode_with(
+                    None,
+                    raw,
+                    chunk,
+                    &mut scalar_chunked[written..written + chunk.len()],
+                    &mut scalar_chunk_state,
+                );
+                written += n;
+            }
+            scalar_chunked.truncate(written);
+            // `raw = true` is excluded from whole-vs-chunked equality because of the
+            // documented `carried_cr_only` rapidyenc quirk (a 1- or 2-byte `\r`/`\r\n` chunk
+            // after `ESC` returns 0).
+            if !raw {
+                assert_eq!(
+                    (&scalar_chunked, scalar_chunk_state),
+                    (&scalar_buf, scalar_state),
+                    "scalar decode(raw=false) whole vs chunked diverged"
+                );
+            }
         }
-        plain_chunked.truncate(written);
-        assert_eq!(plain_whole, plain_chunked);
-        assert_eq!(plain_state, chunk_state);
-    }
 
-    let mut raw_buf = vec![0u8; src.len()];
-    let mut raw_state = init;
-    let _ = decode(true, src, &mut raw_buf, &mut raw_state);
+        // For `raw = false`, cross-check against 1-byte calls (which bypass the 8-byte SWAR
+        // loop) so the scalar SWAR implementation is independently verified during fuzzing.
+        if !raw {
+            let mut byte_buf = Vec::with_capacity(src.len());
+            let mut byte_state = init;
+            for &b in src {
+                let mut one = [0u8; 1];
+                let n = decode_with(None, false, &[b], &mut one, &mut byte_state);
+                byte_buf.extend_from_slice(&one[..n]);
+            }
+            assert_eq!(
+                (&scalar_buf, scalar_state),
+                (&byte_buf, byte_state),
+                "scalar SWAR decode(raw=false) diverged from byte-at-a-time oracle"
+            );
+        }
+
+        if payload.len() >= BLOCK {
+            for (name, kernel) in decode_kernels() {
+                let mut simd_buf = vec![0u8; src.len()];
+                let mut simd_state = init;
+                let n_simd = decode_with(Some(kernel), raw, src, &mut simd_buf, &mut simd_state);
+                simd_buf.truncate(n_simd);
+                assert_eq!(
+                    (&simd_buf, simd_state),
+                    (&scalar_buf, scalar_state),
+                    "kernel {name} decode(raw={raw}) whole diverged from scalar (head={head})"
+                );
+
+                if !chunk_bufs.is_empty() && max_chunk >= BLOCK {
+                    let mut simd_chunked = vec![0u8; src.len()];
+                    let mut simd_chunk_state = init;
+                    let mut written = 0usize;
+                    for chunk_buf in &chunk_bufs {
+                        let chunk = chunk_buf.as_slice();
+                        let n = decode_with(
+                            Some(kernel),
+                            raw,
+                            chunk,
+                            &mut simd_chunked[written..written + chunk.len()],
+                            &mut simd_chunk_state,
+                        );
+                        written += n;
+                    }
+                    simd_chunked.truncate(written);
+                    assert_eq!(
+                        (&simd_chunked, simd_chunk_state),
+                        (&scalar_chunked, scalar_chunk_state),
+                        "kernel {name} decode(raw={raw}) chunked diverged from scalar (head={head})"
+                    );
+                }
+            }
+        }
+    }
 });

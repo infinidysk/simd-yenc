@@ -37,7 +37,7 @@ fn decode_article(payload: &[u8]) -> (Vec<u8>, u32) {
 | Function | What it does |
 |---|---|
 | `decode_incremental` | Decodes a dot-stuffed NNTP article body with the fastest SIMD kernel for the CPU. Stops at a `=y` control line or the NNTP terminator. |
-| `decode` | Decodes any chunk of yEnc data, with or without dot-stuffing. Scalar. |
+| `decode` | Decodes any chunk of yEnc data, with or without dot-stuffing, using the fastest SIMD kernel for the CPU (SWAR scalar code for inputs under 64 bytes and other targets). Does not stop at end markers. |
 | `encode` | Encodes data as yEnc body lines with the fastest SIMD kernel for the CPU (`line_size >= 12` on arm64 and AVX2, `>= 16` on other x86-64 tiers; shorter lines and short inputs use scalar code). |
 | `encode_into` | Appends yEnc body lines to an existing `Vec<u8>` with the fastest SIMD kernel for the CPU (scalar for shorter lines and short inputs), writing directly into spare capacity without growing a buffer that already fits. |
 | `crc32` | Continues a standard CRC-32 (IEEE, as yEnc and PAR2 use it) with the fastest implementation for the CPU. |
