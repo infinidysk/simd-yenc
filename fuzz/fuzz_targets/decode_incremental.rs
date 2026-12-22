@@ -1,11 +1,17 @@
 #![no_main]
 
+mod common;
+
+use common::{AlignedTailBuf, chunk_plan, head_offset};
 use libfuzzer_sys::fuzz_target;
 use simd_yenc::fuzz_hooks::{DecodeKernel, decode_incremental_with, decode_kernels};
 use simd_yenc::{DecodeEnd, DecoderState, decode};
 
 const BLOCK: usize = 64;
 const PREFIX: &[u8] = b"prefix!";
+// Right-aligned before `src[0]` when `head > 0`, so an under-read into lead padding sees
+// `\r\n=` and trips differential checks against scalar.
+const DECODE_LEAD: &[u8] = b"\r\n=";
 
 const INIT_PREFIXES: &[&[u8]] = &[
     b"", b"=", b"\r", b"\n", b"\r\n", b"\r\n.", b"\r\n=", b"\r\n.\r", b"a", b"a=", b"a\r",
@@ -53,15 +59,13 @@ fn prepare_step_buf(step_buf: &mut Vec<u8>, prefix: &[u8], cap: usize) -> usize 
     needed_cap
 }
 
-/// Runs `decode_incremental_with` on exact-size heap allocations so ASan catches
-/// any SIMD over-read or over-write past `src` or `dst.capacity()`.
+/// Runs `decode_incremental_with` on a pre-allocated exact-end aligned buffer.
 fn run_whole(
     kernel: Option<DecodeKernel>,
-    payload: &[u8],
+    src: &[u8],
     init: DecoderState,
     cap_mode: u8,
 ) -> (Vec<u8>, usize, DecodeEnd, DecoderState) {
-    let exact_src: Box<[u8]> = payload.into();
     let prefix = dst_prefix(cap_mode);
     let mut state = init;
     let mut out = Vec::new();
@@ -69,16 +73,16 @@ fn run_whole(
     let mut pos = 0usize;
 
     // Exercise 0 spare capacity at start without writing past capacity.
-    let (used0, end0) = decode_incremental_with(kernel, &exact_src, &mut out, &mut state);
+    let (used0, end0) = decode_incremental_with(kernel, src, &mut out, &mut state);
     assert_eq!(used0, 0);
     assert_eq!(end0, DecodeEnd::None);
     assert_eq!(state, init);
 
     loop {
-        let rem = exact_src.len() - pos;
+        let rem = src.len() - pos;
         let cap = step_capacity(cap_mode, rem);
         let needed_cap = prepare_step_buf(&mut step_buf, prefix, cap);
-        let tail = &exact_src[pos..];
+        let tail = &src[pos..];
         let (used, end) = decode_incremental_with(kernel, tail, &mut step_buf, &mut state);
         assert_eq!(step_buf.capacity(), needed_cap, "kernel reallocated dst");
         assert_eq!(
@@ -89,7 +93,7 @@ fn run_whole(
         assert!(used <= tail.len(), "kernel consumed past src len");
         out.extend_from_slice(&step_buf[prefix.len()..]);
         pos += used;
-        if end != DecodeEnd::None || pos >= exact_src.len() {
+        if end != DecodeEnd::None || pos >= src.len() {
             return (out, pos, end, state);
         }
         assert!(used > 0, "kernel stalled with spare capacity");
@@ -98,8 +102,7 @@ fn run_whole(
 
 fn run_chunked(
     kernel: Option<DecodeKernel>,
-    payload: &[u8],
-    chunk_size: usize,
+    chunk_bufs: &[AlignedTailBuf],
     init: DecoderState,
     cap_mode: u8,
 ) -> (Vec<u8>, usize, DecodeEnd, DecoderState) {
@@ -107,24 +110,16 @@ fn run_chunked(
     let mut state = init;
     let mut out = Vec::new();
     let mut step_buf = Vec::new();
-    let mut exact_chunk = Vec::new();
     let mut pos = 0usize;
 
-    while pos < payload.len() {
-        let slice_end = pos.saturating_add(chunk_size).min(payload.len());
-        let chunk_len = slice_end - pos;
-        if exact_chunk.capacity() != chunk_len {
-            exact_chunk = Vec::with_capacity(chunk_len);
-        }
-        exact_chunk.clear();
-        exact_chunk.extend_from_slice(&payload[pos..slice_end]);
-
+    for chunk_buf in chunk_bufs {
+        let chunk = chunk_buf.as_slice();
         let mut off = 0usize;
-        while off < exact_chunk.len() {
-            let rem = exact_chunk.len() - off;
+        while off < chunk.len() {
+            let rem = chunk.len() - off;
             let cap = step_capacity(cap_mode, rem);
             let needed_cap = prepare_step_buf(&mut step_buf, prefix, cap);
-            let sub = &exact_chunk[off..];
+            let sub = &chunk[off..];
             let (used, end) = decode_incremental_with(kernel, sub, &mut step_buf, &mut state);
             assert_eq!(step_buf.capacity(), needed_cap, "kernel reallocated dst");
             assert_eq!(
@@ -146,76 +141,107 @@ fn run_chunked(
 }
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() < 3 {
+    if data.len() < 4 {
         let mut out = Vec::with_capacity(data.len());
         let mut state = DecoderState::default();
         let _ = simd_yenc::decode_incremental(data, &mut out, &mut state);
         return;
     }
 
-    let chunk_size = usize::from(data[0]).max(1);
+    let head = head_offset(data[0]);
     let cap_mode = data[1];
     let init = initial_state(data[2]);
-    let payload = &data[3..];
+    let n_splits = usize::from(data[3] & 0x0f);
+    let rest = &data[4..];
+    let (split_spec, payload) = rest.split_at(n_splits.min(rest.len()));
+    let chunks = chunk_plan(payload.len(), split_spec);
 
-    let scalar_whole = run_whole(None, payload, init, cap_mode);
-    let scalar_chunked = run_chunked(None, payload, chunk_size, init, cap_mode);
-    assert_eq!(
-        scalar_whole, scalar_chunked,
-        "scalar whole vs chunked({chunk_size}) diverged"
-    );
+    // Allocate exact-end aligned read-only buffers once and reuse across scalar, SIMD kernels,
+    // and public dispatchers so ASan checks bounds without redundant per-kernel copies.
+    let exact_src = AlignedTailBuf::from_slice(head, payload, DECODE_LEAD);
+    let src = exact_src.as_slice();
+    let chunk_bufs: Vec<AlignedTailBuf> = if chunks.len() > 1 {
+        let mut pos = 0usize;
+        chunks
+            .iter()
+            .map(|&chunk_len| {
+                let chunk_head = if head == 0 { 0 } else { (head + pos) & 0x3f };
+                let buf = AlignedTailBuf::from_slice(
+                    chunk_head,
+                    &payload[pos..pos + chunk_len],
+                    DECODE_LEAD,
+                );
+                pos += chunk_len;
+                buf
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let scalar_whole = run_whole(None, src, init, cap_mode);
+    if !chunk_bufs.is_empty() {
+        let scalar_chunked = run_chunked(None, &chunk_bufs, init, cap_mode);
+        assert_eq!(
+            scalar_whole, scalar_chunked,
+            "scalar whole vs chunked({chunks:?}) diverged"
+        );
+    }
 
     // `block::decode_incremental` caps input to spare output capacity and delegates
     // calls below `BLOCK` bytes straight to scalar, so per-kernel passes would only
     // repeat scalar work when every step is smaller than `BLOCK`.
-    if step_capacity(cap_mode, payload.len()) >= BLOCK {
+    let max_chunk = chunks.iter().copied().max().unwrap_or(0);
+    if payload.len() >= BLOCK && step_capacity(cap_mode, payload.len()) >= BLOCK {
         for (name, kernel) in decode_kernels() {
-            let simd_whole = run_whole(Some(kernel), payload, init, cap_mode);
+            let simd_whole = run_whole(Some(kernel), src, init, cap_mode);
             assert_eq!(
                 simd_whole, scalar_whole,
-                "kernel {name} whole diverged from scalar"
+                "kernel {name} whole diverged from scalar (head={head})"
             );
-            if chunk_size >= BLOCK {
-                let simd_chunked = run_chunked(Some(kernel), payload, chunk_size, init, cap_mode);
+            if !chunk_bufs.is_empty() && max_chunk >= BLOCK {
+                let simd_chunked = run_chunked(Some(kernel), &chunk_bufs, init, cap_mode);
                 assert_eq!(
                     simd_chunked, scalar_whole,
-                    "kernel {name} chunked({chunk_size}) diverged from scalar"
+                    "kernel {name} chunked({chunks:?}) diverged from scalar (head={head})"
                 );
             }
         }
     }
 
-    // Exercise public decode_incremental dispatcher on exact-size allocation.
-    let exact_src: Box<[u8]> = payload.into();
-    let mut pub_out = Vec::with_capacity(exact_src.len());
+    // Exercise public decode_incremental dispatcher on the same exact-end aligned allocation.
+    let mut pub_out = Vec::with_capacity(src.len());
     let mut pub_state = init;
-    let (pub_used, pub_end) =
-        simd_yenc::decode_incremental(&exact_src, &mut pub_out, &mut pub_state);
+    let (pub_used, pub_end) = simd_yenc::decode_incremental(src, &mut pub_out, &mut pub_state);
     assert_eq!((pub_out, pub_used, pub_end, pub_state), scalar_whole);
 
     // Exercise scalar `decode(false, ...)` whole vs chunked and `decode(true, ...)` whole.
-    let mut plain_whole = vec![0u8; exact_src.len()];
+    let mut plain_whole = vec![0u8; src.len()];
     let mut plain_state = init;
-    let n_whole = decode(false, &exact_src, &mut plain_whole, &mut plain_state);
+    let n_whole = decode(false, src, &mut plain_whole, &mut plain_state);
     plain_whole.truncate(n_whole);
 
-    let mut plain_chunked = vec![0u8; exact_src.len()];
-    let mut chunk_state = init;
-    let mut written = 0usize;
-    for chunk in exact_src.chunks(chunk_size) {
-        let n = decode(
-            false,
-            chunk,
-            &mut plain_chunked[written..],
-            &mut chunk_state,
-        );
-        written += n;
+    if chunks.len() > 1 {
+        let mut plain_chunked = vec![0u8; src.len()];
+        let mut chunk_state = init;
+        let mut pos = 0usize;
+        let mut written = 0usize;
+        for &chunk_len in &chunks {
+            let n = decode(
+                false,
+                &src[pos..pos + chunk_len],
+                &mut plain_chunked[written..],
+                &mut chunk_state,
+            );
+            pos += chunk_len;
+            written += n;
+        }
+        plain_chunked.truncate(written);
+        assert_eq!(plain_whole, plain_chunked);
+        assert_eq!(plain_state, chunk_state);
     }
-    plain_chunked.truncate(written);
-    assert_eq!(plain_whole, plain_chunked);
-    assert_eq!(plain_state, chunk_state);
 
-    let mut raw_buf = vec![0u8; exact_src.len()];
+    let mut raw_buf = vec![0u8; src.len()];
     let mut raw_state = init;
-    let _ = decode(true, &exact_src, &mut raw_buf, &mut raw_state);
+    let _ = decode(true, src, &mut raw_buf, &mut raw_state);
 });

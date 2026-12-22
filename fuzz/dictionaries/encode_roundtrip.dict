@@ -1,0 +1,11 @@
+# Raw input bytes that map (+42 mod 256) to always-escaped (NUL, LF, CR, '=')
+# and line-edge escaped (TAB, SPACE, '.') wire bytes.
+"\xd6"
+"\xe0"
+"\xe3"
+"\x13"
+"\xdf"
+"\xf6"
+"\x04"
+"\xd6\xe0\xe3\x13"
+"\xdf\xf6\x04"
