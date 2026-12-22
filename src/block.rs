@@ -55,6 +55,28 @@ pub(crate) struct Kernel {
 #[derive(Clone, Copy)]
 pub(crate) struct Supported(&'static Kernel);
 
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Supported {
+    pub(crate) const fn kernel(self) -> &'static Kernel {
+        self.0
+    }
+}
+
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn lut() -> Lut {
+    LUT.as_ptr()
+}
+
 #[cfg(test)]
 impl PartialEq for Supported {
     fn eq(&self, other: &Self) -> bool {

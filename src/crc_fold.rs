@@ -43,9 +43,16 @@ pub(crate) fn select() -> Option<fn(u32, &[u8]) -> u32> {
 }
 
 /// Returns the fold-loop CRC-32 entry point whenever the CPU supports `pclmulqdq` + `sse2`
-/// (even when `vpclmulqdq` or `crc32fast` would win by default), so fuzzing exercises it
-/// on every x86-64 runner.
-#[cfg(feature = "fuzz")]
+/// (even when `vpclmulqdq` or `crc32fast` would win by default), so fuzzing and guard-page
+/// tests exercise it on every x86-64 runner.
+#[cfg(any(
+    feature = "fuzz",
+    all(
+        test,
+        target_pointer_width = "64",
+        any(target_os = "macos", target_os = "linux")
+    )
+))]
 pub(crate) fn available() -> Option<(&'static str, crate::CrcFn)> {
     (has!("pclmulqdq") && has!("sse2")).then_some(("crc_fold", entry))
 }

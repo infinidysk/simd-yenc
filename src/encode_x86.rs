@@ -1,20 +1,16 @@
-//! The SSE2, SSSE3, AVX, AVX2 and AVX-512 VBMI2 yEnc encoder kernels (`x86_64`).
-//! `encode.rs` holds the driver and scalar tail.
+//! The SSE2, SSSE3, AVX and AVX-512 VBMI2 yEnc encoder kernels (`x86_64`).
+//! `encode.rs` holds the driver and scalar tail, and `encode_avx2.rs` holds AVX2.
 #![allow(clippy::cast_possible_truncation)] // 64-bit only: values are bounded by vector/line lengths.
-
-use std::sync::LazyLock;
 
 use core::arch::x86_64::{
     __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_adds_epi8, _mm_alignr_epi8, _mm_and_si128,
     _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cvtsi32_si128, _mm_extract_epi8, _mm_load_si128,
     _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_shuffle_epi8,
     _mm_slli_si128, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm256_abs_epi8,
-    _mm256_add_epi8, _mm256_adds_epi8, _mm256_andnot_si256, _mm256_blendv_epi8,
-    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_load_si256, _mm256_loadu_si256,
-    _mm256_mask_expand_epi8, _mm256_movemask_epi8, _mm256_permute2x128_si256, _mm256_set_epi64x,
-    _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_ternarylogic_epi32,
-    _pdep_u64, _pext_u64,
+    _mm256_add_epi8, _mm256_adds_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+    _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_mask_expand_epi8,
+    _mm256_movemask_epi8, _mm256_set_epi64x, _mm256_set1_epi8, _mm256_shuffle_epi8,
+    _mm256_storeu_si256, _mm256_ternarylogic_epi32, _pdep_u64, _pext_u64,
 };
 
 use crate::encode::{ESCAPED_LUT, Kernel};
@@ -29,9 +25,6 @@ pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     encode: encode_ssse3_popcnt,
 };
 pub(crate) static AVX: Kernel = Kernel { encode: encode_avx };
-pub(crate) static AVX2: Kernel = Kernel {
-    encode: encode_avx2,
-};
 pub(crate) static VBMI2: Kernel = Kernel {
     encode: encode_vbmi2,
 };
@@ -52,19 +45,6 @@ struct ExpandEntry16 {
     mask_b: [i8; 16],
     mix_a: [u8; 16],
     mix_b: [u8; 16],
-}
-
-/// 32-byte aligned 32-byte shuffle entry for AVX2 16-byte expansion.
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct Shuf32([u8; 32]);
-
-/// 32-byte aligned 32-byte merge-mask + 32-byte add-mix entry for the AVX2 1-escape path.
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct ExpandEntry32 {
-    mask: [i8; 32],
-    mix: [u8; 32],
 }
 
 /// Packed little-endian EOL last-char + CRLF output: either `[b'=', wire + 64, b'\r', b'\n']`
@@ -143,24 +123,25 @@ struct SseTables {
     expand_shufmaskmix: [ExpandEntry16; 33],
 }
 
-static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
+static SSE_TABLES: SseTables = {
     let mut shuf_mix = [ShufMix {
         shuf: [0; 16],
         mix: [0; 16],
     }; 256];
     let mut expand_mask = [0u16; 256];
-    for i in 0..256usize {
-        let mut k = i;
+    let mut i = 0;
+    while i < 256 {
         let mut expand = 0u16;
-        let mut p = 0usize;
-        for j in 0..8usize {
-            if k & 1 != 0 {
+        let mut p = 0;
+        let mut j = 0;
+        while j < 8 {
+            if i >> j & 1 != 0 {
                 shuf_mix[i].shuf[j + p] = 0xf0 + j as u8;
                 p += 1;
             }
-            expand |= 1u16 << (j + p);
+            expand |= 1 << (j + p);
             shuf_mix[i].shuf[j + p] = j as u8;
-            k >>= 1;
+            j += 1;
         }
         while p < 8 {
             shuf_mix[i].shuf[8 + p] = (8 + p + 0x40) as u8;
@@ -168,17 +149,20 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
         }
         expand_mask[i] = expand;
         let mut prev_esc = false;
-        for pos in 0..16usize {
-            let is_esc = (shuf_mix[i].shuf[pos] & 0xf0) == 0xf0;
-            let mut add = 42u8;
-            if is_esc {
-                add = b'=';
+        let mut pos = 0;
+        while pos < 16 {
+            let is_esc = shuf_mix[i].shuf[pos] & 0xf0 == 0xf0;
+            shuf_mix[i].mix[pos] = if is_esc {
+                b'='
             } else if prev_esc {
-                add = 42 + 64;
-            }
-            shuf_mix[i].mix[pos] = add;
+                42 + 64
+            } else {
+                42
+            };
             prev_esc = is_esc;
+            pos += 1;
         }
+        i += 1;
     }
 
     let mut expand_maskmix = [ExpandEntry16 {
@@ -189,9 +173,11 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
     }; 33];
     let mut expand_shufmaskmix = expand_maskmix;
     // Indexed by `idx = 0` when `mask == 0` (`n = 32`), or `idx = bit + 1` (`n = bit`).
-    for idx in 0..33usize {
+    let mut idx = 0;
+    while idx < 33 {
         let n = if idx == 0 { 32 } else { idx - 1 };
-        for j in 0..32usize {
+        let mut j = 0;
+        while j < 32 {
             let m = if n > j { -1i8 } else { 0i8 };
             let mix = if n == j {
                 b'='
@@ -206,7 +192,7 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
                 expand_shufmaskmix[idx].mask_a[j] = if n == j {
                     -1i8
                 } else {
-                    (j - usize::from(n < j)) as i8
+                    (j - (n < j) as usize) as i8
                 };
                 expand_shufmaskmix[idx].mix_a[j] = mix;
             } else {
@@ -216,7 +202,9 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
                 expand_shufmaskmix[idx].mask_b[k] = if n >= j { -1i8 } else { 0i8 };
                 expand_shufmaskmix[idx].mix_b[k] = mix;
             }
+            j += 1;
         }
+        idx += 1;
     }
 
     SseTables {
@@ -225,57 +213,7 @@ static SSE_TABLES: LazyLock<SseTables> = LazyLock::new(|| {
         expand_maskmix,
         expand_shufmaskmix,
     }
-});
-
-/// 32-byte aligned merge-mask + add-mix table for the AVX2 0/1-escape fast path.
-/// Indexed by `mask.leading_zeros()` (`32` when `mask == 0`, else `31 - bit`).
-static AVX2_MERGEMIX: [ExpandEntry32; 33] = {
-    let mut table = [ExpandEntry32 {
-        mask: [0; 32],
-        mix: [0; 32],
-    }; 33];
-    let mut i = 0usize;
-    while i < 33 {
-        let n = if i == 32 { 32 } else { 31 - i };
-        let mut j = 0usize;
-        while j < 32 {
-            table[i].mask[j] = if n >= j { -1i8 } else { 0i8 };
-            table[i].mix[j] = if n == j {
-                b'='
-            } else if n + 1 == j {
-                42 + 64
-            } else {
-                42
-            };
-            j += 1;
-        }
-        i += 1;
-    }
-    table
 };
-
-/// 2 MiB AVX2 16-byte expansion table, initialized lazily on first use of the dense path
-/// (`>= 2` escapes in a 32-byte half) so sparse-only callers never allocate it.
-static AVX2_SHUF_EXPAND: LazyLock<Box<[Shuf32]>> = LazyLock::new(|| {
-    let mut shuf_expand = vec![Shuf32([0; 32]); 65536].into_boxed_slice();
-    for (i, entry) in shuf_expand.iter_mut().enumerate() {
-        let mut k = i;
-        let mut p = 0usize;
-        for j in 0..16usize {
-            if k & 1 != 0 {
-                entry.0[j + p] = 0xff;
-                p += 1;
-            }
-            entry.0[j + p] = j as u8;
-            k >>= 1;
-        }
-        while p < 16 {
-            entry.0[16 + p] = 0x40;
-            p += 1;
-        }
-    }
-    shuf_expand
-});
 
 /// Writes `EOL_LAST_CHAR[byte]` to `p` and returns the advanced pointer (by 3 or 4 bytes).
 ///
@@ -300,26 +238,9 @@ unsafe fn handle_initial_col(
     i: &mut isize,
     p: &mut *mut u8,
     col: &mut isize,
-    consume_midline_byte: bool,
 ) {
     // SAFETY: caller guarantees readable input and writable output.
     unsafe {
-        if consume_midline_byte && *col < 0 && *col != -line_size_i + 1 {
-            // AVX2's 1-escape fast path loads at `es + i - 1`, so consume one byte first to
-            // keep that `-1` load inside `src`.
-            let c = *es.offset(*i);
-            *i += 1;
-            let wire = c.wrapping_add(42);
-            if matches!(wire, 0 | b'\n' | b'\r' | b'=') {
-                (*p).cast::<[u8; 2]>().write([b'=', wire.wrapping_add(64)]);
-                *p = (*p).add(2);
-                *col += 2;
-            } else {
-                (*p).write(wire);
-                *p = (*p).add(1);
-                *col += 1;
-            }
-        }
         if *col >= 0 {
             let c = *es.offset(*i);
             *i += 1;
@@ -432,7 +353,7 @@ macro_rules! define_ssse3_kernel {
                 return (0, 0);
             }
 
-            let tables = &*SSE_TABLES;
+            let tables = &SSE_TABLES;
             let line_size_i = line_size.cast_signed();
             let line_size_offset = -line_size_i + 1;
             let mut col = (*col_offset).cast_signed() + line_size_offset;
@@ -442,7 +363,7 @@ macro_rules! define_ssse3_kernel {
             let mut i = -((len - INPUT_OFFSET).cast_signed());
 
             // SAFETY: `i < 0` guarantees >= 65 readable bytes and `p` is within capacity.
-            unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col, false) };
+            unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col) };
 
             // SAFETY: `CMP_TBL` is 16-byte aligned.
             let cmp_tbl = unsafe { _mm_load_si128(CMP_TBL.0.as_ptr().cast()) };
@@ -654,7 +575,7 @@ unsafe fn encode_sse2(
         return (0, 0);
     }
 
-    let tables = &*SSE_TABLES;
+    let tables = &SSE_TABLES;
     let line_size_i = line_size.cast_signed();
     let line_size_offset = -line_size_i + 1;
     let mut col = (*col_offset).cast_signed() + line_size_offset;
@@ -664,7 +585,7 @@ unsafe fn encode_sse2(
     let mut i = -((len - INPUT_OFFSET).cast_signed());
 
     // SAFETY: `i < 0` guarantees >= 65 readable bytes and `p` is within capacity.
-    unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col, false) };
+    unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col) };
 
     let v_nul = _mm_set1_epi8(0u8.wrapping_sub(42).cast_signed());
     let v_lf = _mm_set1_epi8(b'\n'.wrapping_sub(42).cast_signed());
@@ -814,214 +735,6 @@ unsafe fn encode_sse2(
     (len - remaining, written)
 }
 
-/// 256-bit AVX2 encoder kernel (64 input bytes per iteration).
-#[target_feature(enable = "avx2,popcnt,bmi1,lzcnt")]
-unsafe fn encode_avx2(
-    line_size: usize,
-    col_offset: &mut usize,
-    src: *const u8,
-    len: usize,
-    dst: *mut u8,
-) -> (usize, usize) {
-    const YMM_SIZE: usize = 32;
-    const INPUT_OFFSET: usize = YMM_SIZE * 4;
-    if len <= INPUT_OFFSET || line_size < 16 {
-        return (0, 0);
-    }
-
-    let mut shuf_expand: Option<&[Shuf32]> = None;
-    let line_size_i = line_size.cast_signed();
-    let line_size_offset = -line_size_i + 1;
-    let mut col = (*col_offset).cast_signed() + line_size_offset;
-    let mut p = dst;
-    // SAFETY: `len > INPUT_OFFSET`.
-    let es = unsafe { src.add(len - INPUT_OFFSET) };
-    let mut i = -((len - INPUT_OFFSET).cast_signed());
-
-    // Consume at least 1 byte so the `-1` offset load in the fast path stays inside `src`.
-    // SAFETY: `i < 0` guarantees >= 129 readable bytes and `p` is within capacity.
-    unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col, true) };
-
-    // SAFETY: `CMP_TBL` is 16-byte aligned.
-    let cmp_tbl = unsafe { _mm256_broadcastsi128_si256(_mm_load_si128(CMP_TBL.0.as_ptr().cast())) };
-    let v42 = _mm256_set1_epi8(42);
-    let v106 = _mm256_set1_epi8(42 + 64);
-    let v_eq = _mm256_set1_epi8(b'='.cast_signed());
-    let sol_add = _mm256_set_epi64x(0, 0, 0, 88);
-
-    let mut at_line_start = false;
-    while i < 0 {
-        // SAFETY: `i < 0` guarantees >= 129 bytes readable at `es.offset(i)` and `p` stays
-        // within the caller's worst-case buffer plus 64-byte overhang.
-        unsafe {
-            let base = es.offset(i);
-            let mut data_a = _mm256_loadu_si256(base.cast());
-            let mut data_b = _mm256_loadu_si256(base.add(YMM_SIZE).cast());
-            i += (YMM_SIZE * 2).cast_signed();
-
-            let cmp_a = if at_line_start {
-                at_line_start = false;
-                _mm256_cmpeq_epi8(
-                    _mm256_shuffle_epi8(
-                        cmp_tbl,
-                        _mm256_adds_epi8(_mm256_abs_epi8(data_a), sol_add),
-                    ),
-                    data_a,
-                )
-            } else {
-                _mm256_cmpeq_epi8(
-                    _mm256_shuffle_epi8(cmp_tbl, _mm256_abs_epi8(data_a)),
-                    data_a,
-                )
-            };
-            let cmp_b = _mm256_cmpeq_epi8(
-                _mm256_shuffle_epi8(cmp_tbl, _mm256_abs_epi8(data_b)),
-                data_b,
-            );
-
-            let mask_a = _mm256_movemask_epi8(cmp_a).cast_unsigned();
-            let mask_b = _mm256_movemask_epi8(cmp_b).cast_unsigned();
-            let mask_bits_a = mask_a.count_ones() as usize;
-            let mask_bits_b = mask_b.count_ones() as usize;
-            let output_bytes_a = mask_bits_a + YMM_SIZE;
-
-            if (mask_bits_a | mask_bits_b) > 1 {
-                data_a = _mm256_add_epi8(data_a, _mm256_blendv_epi8(v42, v106, cmp_a));
-                data_b = _mm256_add_epi8(data_b, _mm256_blendv_epi8(v42, v106, cmp_b));
-
-                let m1 = (mask_a & 0xffff) as usize;
-                let m2 = (mask_a >> 16) as usize;
-                let m3 = (mask_b & 0xffff) as usize;
-                let m4 = (mask_b >> 16) as usize;
-
-                let dup1_a = _mm256_inserti128_si256::<1>(data_a, _mm256_castsi256_si128(data_a));
-                let dup1_b = _mm256_inserti128_si256::<1>(data_b, _mm256_castsi256_si128(data_b));
-                let dup2_a = _mm256_permute2x128_si256::<0x11>(data_a, data_a);
-                let dup2_b = _mm256_permute2x128_si256::<0x11>(data_b, data_b);
-
-                let shuf_tbl = *shuf_expand.get_or_insert_with(|| &AVX2_SHUF_EXPAND);
-                let shuf1_a = _mm256_load_si256(shuf_tbl[m1].0.as_ptr().cast());
-                let shuf2_a = _mm256_load_si256(shuf_tbl[m2].0.as_ptr().cast());
-                let shuf1_b = _mm256_load_si256(shuf_tbl[m3].0.as_ptr().cast());
-                let shuf2_b = _mm256_load_si256(shuf_tbl[m4].0.as_ptr().cast());
-
-                let data1_a =
-                    _mm256_blendv_epi8(_mm256_shuffle_epi8(dup1_a, shuf1_a), v_eq, shuf1_a);
-                let data2_a =
-                    _mm256_blendv_epi8(_mm256_shuffle_epi8(dup2_a, shuf2_a), v_eq, shuf2_a);
-                let data1_b =
-                    _mm256_blendv_epi8(_mm256_shuffle_epi8(dup1_b, shuf1_b), v_eq, shuf1_b);
-                let data2_b =
-                    _mm256_blendv_epi8(_mm256_shuffle_epi8(dup2_b, shuf2_b), v_eq, shuf2_b);
-
-                let shuf1_len = (m1 as u32).count_ones() as usize + 16;
-                let shuf3_len = (m3 as u32).count_ones() as usize + 16;
-                _mm256_storeu_si256(p.cast(), data1_a);
-                _mm256_storeu_si256(p.add(shuf1_len).cast(), data2_a);
-                _mm256_storeu_si256(p.add(output_bytes_a).cast(), data1_b);
-                _mm256_storeu_si256(p.add(output_bytes_a + shuf3_len).cast(), data2_b);
-                let output_bytes = YMM_SIZE + output_bytes_a + mask_bits_b;
-                p = p.add(output_bytes);
-                col += output_bytes.cast_signed();
-
-                if col >= 0 {
-                    let mut shift_amt = (mask_bits_b + YMM_SIZE).cast_signed() - 1 - col;
-                    let mut eq_mask: u64 = if shift_amt < 0 {
-                        shift_amt += output_bytes_a.cast_signed();
-                        i += mask_bits_b.cast_signed();
-                        let lo = u64::from(_mm256_movemask_epi8(shuf1_a).cast_unsigned());
-                        let hi = u64::from(_mm256_movemask_epi8(shuf2_a).cast_unsigned());
-                        lo | (hi << shuf1_len)
-                    } else {
-                        let lo = u64::from(_mm256_movemask_epi8(shuf1_b).cast_unsigned());
-                        let hi = u64::from(_mm256_movemask_epi8(shuf2_b).cast_unsigned());
-                        lo | (hi << shuf3_len)
-                    };
-
-                    eq_mask >>= shift_amt;
-                    let bit_count = (eq_mask.count_ones() as usize).cast_signed();
-                    i += bit_count;
-                    let revert = col + isize::from(eq_mask & 1 != 0);
-                    p = p.offset(-revert);
-                    i -= revert;
-                    p = write_eol_last_char(p, *es.offset(i));
-                    i += 1;
-                    col = line_size_offset;
-                    at_line_start = true;
-                }
-            } else {
-                let output_bytes_b = mask_bits_b + YMM_SIZE;
-                let mut bit_index_a = mask_a.leading_zeros() as usize;
-                let mut bit_index_b = mask_b.leading_zeros() as usize;
-
-                let entry_a = &AVX2_MERGEMIX[bit_index_a];
-                let entry_b = &AVX2_MERGEMIX[bit_index_b];
-                let merge_a = _mm256_load_si256(entry_a.mask.as_ptr().cast());
-                let merge_b = _mm256_load_si256(entry_b.mask.as_ptr().cast());
-
-                // SAFETY: `handle_initial_col` consumed >= 1 byte before the loop, so
-                // `es.offset(i - 65)` is >= `src`.
-                let shifted_a = _mm256_loadu_si256(es.offset(i - 65).cast());
-                let shifted_b = _mm256_loadu_si256(es.offset(i - 33).cast());
-
-                data_a = _mm256_andnot_si256(cmp_a, data_a);
-                data_a = _mm256_blendv_epi8(shifted_a, data_a, merge_a);
-                data_a = _mm256_add_epi8(data_a, _mm256_load_si256(entry_a.mix.as_ptr().cast()));
-                _mm256_storeu_si256(p.cast(), data_a);
-                p.add(YMM_SIZE).write(
-                    (*es.offset(i - 1 - YMM_SIZE.cast_signed()))
-                        .wrapping_add(42)
-                        .wrapping_add((64 & (mask_a >> 25)) as u8),
-                );
-                p = p.add(output_bytes_a);
-
-                data_b = _mm256_andnot_si256(cmp_b, data_b);
-                data_b = _mm256_blendv_epi8(shifted_b, data_b, merge_b);
-                data_b = _mm256_add_epi8(data_b, _mm256_load_si256(entry_b.mix.as_ptr().cast()));
-                _mm256_storeu_si256(p.cast(), data_b);
-                p.add(YMM_SIZE).write(
-                    (*es.offset(i - 1))
-                        .wrapping_add(42)
-                        .wrapping_add((64 & (mask_b >> 25)) as u8),
-                );
-                p = p.add(output_bytes_b);
-                col += (output_bytes_a + output_bytes_b).cast_signed();
-
-                if col >= 0 {
-                    if col > output_bytes_b.cast_signed() {
-                        bit_index_a += 1 + output_bytes_b;
-                        i += (output_bytes_b - YMM_SIZE).cast_signed();
-                        if col == bit_index_a.cast_signed() {
-                            p = p.sub(1);
-                        } else {
-                            i += isize::from(col > bit_index_a.cast_signed());
-                        }
-                    } else {
-                        bit_index_b += 1;
-                        if col == bit_index_b.cast_signed() {
-                            p = p.sub(1);
-                        } else {
-                            i += isize::from(col > bit_index_b.cast_signed());
-                        }
-                    }
-                    i -= col;
-                    p = p.offset(-col);
-                    p = write_eol_last_char(p, *es.offset(i));
-                    i += 1;
-                    col = line_size_offset;
-                    at_line_start = true;
-                }
-            }
-        }
-    }
-
-    *col_offset = (col + line_size_i - 1).cast_unsigned();
-    let remaining = (-(i - INPUT_OFFSET.cast_signed())).cast_unsigned();
-    // SAFETY: `p` started at `dst` and advanced within the caller's writable buffer.
-    let written = unsafe { p.offset_from_unsigned(dst) };
-    (len - remaining, written)
-}
-
 /// 256-bit AVX-512 VBMI2 encoder kernel (64 input bytes per iteration, no large LUT).
 #[target_feature(enable = "avx2,popcnt,bmi1,bmi2,lzcnt,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn encode_vbmi2(
@@ -1047,7 +760,7 @@ unsafe fn encode_vbmi2(
     let mut i = -((len - INPUT_OFFSET).cast_signed());
 
     // SAFETY: `i < 0` guarantees >= 129 readable bytes and `p` is within capacity.
-    unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col, false) };
+    unsafe { handle_initial_col(line_size_i, es, &mut i, &mut p, &mut col) };
 
     // SAFETY: `CMP_TBL` is 16-byte aligned.
     let cmp_tbl = unsafe { _mm256_broadcastsi128_si256(_mm_load_si128(CMP_TBL.0.as_ptr().cast())) };

@@ -716,6 +716,70 @@ fn encode_into_does_not_grow_exact_capacity_buffer() {
     }
 }
 
+/// Exercises the clean-line direct fast path and every bailout condition (middle escape,
+/// line-start/line-end edge escape, and the overlapping final SIMD lanes of non-32-multiple
+/// widths) after an escape-free prefix that aligns onto a line boundary.
+#[test]
+fn encode_kernels_handle_clean_to_dirty_transitions() {
+    const SPECIAL: &[u8] = &[
+        0u8.wrapping_sub(42),
+        b'\r'.wrapping_sub(42),
+        b'\n'.wrapping_sub(42),
+        b'='.wrapping_sub(42),
+        b' '.wrapping_sub(42),
+        b'\t'.wrapping_sub(42),
+        b'.'.wrapping_sub(42),
+    ];
+    // Widths include 128 (`encode_clean_128`), 256, and non-32/non-16-multiple widths whose
+    // multiples align cleanly with 256 + 2048 = 2304 bytes (`36`, `48`, `72`, `144`), hitting
+    // the overlapping final vector load in `encode_clean_any`.
+    let widths = [36u16, 48, 72, 128, 144, 256];
+    let mut cases: Vec<(u16, Vec<u8>)> = Vec::new();
+    for width in widths {
+        let w = usize::from(width);
+        // Clean prefix long enough to enter the clean path at a line boundary (256 for
+        // divisors of 256, 2304 for divisors of 2304).
+        let prefix_len = if 256 % w == 0 { 256 } else { 2304 };
+        let total = prefix_len + 3 * w + 17;
+        // Place each special byte at key lanes of the first clean-path line:
+        // col 0 (BAD_FIRST), col 1, middle, near-end (`w - 17`), and overlap-only tail
+        // lanes (`w - 2`, `w - 1`, which is also BAD_LAST).
+        let positions = [0, 1, w / 2, w - 17, w - 2, w - 1];
+        for &byte in SPECIAL {
+            for &pos in &positions {
+                let mut data = vec![1u8; total];
+                data[prefix_len + pos] = byte;
+                cases.push((width, data));
+            }
+        }
+        // Also test clean -> dirty -> clean -> dirty: `escapes` escapes realign the column
+        // onto a line boundary after two 2048-byte chunks so the clean fast path re-enters,
+        // streams clean lines, and then bails out on a subsequent dirty line.
+        let escapes = w - (4096 % w);
+        for &byte in &[SPECIAL[0], SPECIAL[3], SPECIAL[4], SPECIAL[6]] {
+            for &pos in &[0, w / 2, w - 2, w - 1] {
+                let mut mixed = vec![1u8; prefix_len + 4096 + 3 * w + 17];
+                mixed[prefix_len..prefix_len + escapes].fill(SPECIAL[0]);
+                mixed[prefix_len + 4096 + w + pos] = byte;
+                cases.push((width, mixed));
+            }
+        }
+    }
+
+    for (width, data) in &cases {
+        let expected = scalar::encode(data, *width);
+        for (name, kernel) in encode::available() {
+            let got = encode::encode_checked_bounds(kernel, data, *width);
+            assert_eq!(
+                got,
+                expected,
+                "{name} clean-to-dirty mismatch width={width} len={}",
+                data.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn every_encode_kernel_stays_within_max_encoded_len() {
     let mut rng = Rng(0x2026_0A5A);
