@@ -78,6 +78,18 @@ pub(crate) struct Kernel {
 #[derive(Clone, Copy)]
 pub(crate) struct Supported(&'static Kernel);
 
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Supported {
+    pub(crate) const fn kernel(self) -> &'static Kernel {
+        self.0
+    }
+}
+
 #[cfg(test)]
 impl PartialEq for Supported {
     fn eq(&self, other: &Self) -> bool {
@@ -192,7 +204,7 @@ pub(crate) fn best() -> Option<Supported> {
 /// Upper bound on writable bytes needed to encode `len` bytes with `line_size >= MIN_SIMD_LINE`,
 /// including SIMD store overhang and an optional leading CRLF when resuming at end of line.
 #[inline]
-const fn max_encoded_len(len: usize, line_size: usize) -> usize {
+pub(crate) const fn max_encoded_len(len: usize, line_size: usize) -> usize {
     let escaped = len.saturating_mul(2);
     let breaks = escaped / line_size + 1;
     escaped
@@ -225,7 +237,7 @@ const fn max_input_for_spare(spare: usize, line_size: usize) -> usize {
 /// Returns the number of bytes written.
 ///
 /// SAFETY: `dst` must be writable for at least `max_encoded_len(src.len(), line_size)` bytes.
-unsafe fn encode_scalar_tail(
+pub(crate) unsafe fn encode_scalar_tail(
     line_size: usize,
     col: &mut usize,
     src: &[u8],

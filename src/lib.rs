@@ -47,6 +47,13 @@ mod encode_avx2;
 mod encode_neon;
 #[cfg(target_arch = "x86_64")]
 mod encode_x86;
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod guard_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
@@ -169,7 +176,15 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     func(crc, data)
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(any(
+    feature = "fuzz",
+    all(
+        test,
+        target_pointer_width = "64",
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) type CrcFn = fn(u32, &[u8]) -> u32;
 
 /// Internal hooks for fuzzing every SIMD kernel supported by the host CPU.
