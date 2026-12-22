@@ -117,9 +117,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/.cache-corpus/${{ matrix.arch }}-${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fuzz-corpus-v2-${{ matrix.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fuzz-corpus-${{ matrix.arch }}-${{ matrix.target }}-
+            fuzz-corpus-v2-${{ matrix.arch }}-${{ matrix.target }}-
       - if: steps.select.outputs.run == 'true'
         name: Fuzz ${{ matrix.target }} (${{ matrix.arch }})
         id: fuzz
@@ -156,9 +156,14 @@ jobs:
           # Redirect fuzz execution output to a private log so ASan crash reports and
           # failing bytes never appear in public workflow logs. Disable fork-mode
           # timeout/OOM ignoring so resource-limit failures always trip encrypted capture.
+          dict_args=()
+          if [[ -f "fuzz/dictionaries/${TARGET}.dict" ]]; then
+            dict_args+=("-dict=fuzz/dictionaries/${TARGET}.dict")
+          fi
           set +e
           cargo fuzz run "$TARGET" --target "$TARGET_TRIPLE" \
             "$cache_dir" "fuzz/corpus/$TARGET" -- \
+            "${dict_args[@]}" \
             -fork=4 -ignore_timeouts=0 -ignore_ooms=0 \
             -max_total_time="$duration" -timeout=5 \
             -rss_limit_mb=1024 -malloc_limit_mb=512 -max_len=65536 \
