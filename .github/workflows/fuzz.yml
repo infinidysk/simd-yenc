@@ -10,6 +10,7 @@ on:
       - src/x86.rs
       - src/neon.rs
       - src/encode.rs
+      - src/encode_avx2.rs
       - src/encode_x86.rs
       - src/encode_neon.rs
       - src/crc_fold.rs

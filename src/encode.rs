@@ -1,9 +1,10 @@
 //! Shared SIMD yEnc encoder driver, lookup tables and CPU dispatch.
 //!
-//! Each architecture kernel encodes whole vector chunks into spare `Vec` capacity and hands
-//! the remaining tail to [`encode_scalar_tail`]. Output matches rapidyenc byte for byte.
+//! Each architecture kernel encodes directly into spare `Vec` capacity; AVX2 and NEON
+//! consume the whole chunk while older x86 kernels hand any short tail to
+//! [`encode_scalar_tail`]. Output matches rapidyenc byte for byte.
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 use std::sync::LazyLock;
 
 use crate::scalar;
@@ -89,7 +90,7 @@ impl Eq for Supported {}
 
 /// The encoder kernels this CPU supports, best first.
 #[cfg_attr(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_endian = "little"),
     allow(dead_code) // Called by parity tests on aarch64; `best` returns NEON directly.
 )]
 pub(crate) fn available() -> Vec<(&'static str, Supported)> {
@@ -104,7 +105,7 @@ pub(crate) fn available_all() -> Vec<(&'static str, Supported)> {
 }
 
 #[cfg_attr(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_endian = "little"),
     allow(dead_code) // Called by `available` (parity tests) and `available_all` (`fuzz` feature).
 )]
 fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Supported)> {
@@ -128,8 +129,8 @@ fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Support
             ),
             (
                 "avx2",
-                has!("avx2") && has!("popcnt") && has!("bmi1") && has!("lzcnt"),
-                &crate::encode_x86::AVX2,
+                has!("avx2") && has!("popcnt"),
+                &crate::encode_avx2::AVX2,
             ),
             (
                 "avx",
@@ -151,13 +152,16 @@ fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Support
             .map(|(name, _, kernel)| (name, Supported(kernel)))
             .collect()
     };
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let found = {
         let _ = apply_perf_exclusions;
         // NEON is part of the aarch64 base architecture.
         vec![("neon", Supported(&crate::encode_neon::NEON))]
     };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     let found = {
         let _ = apply_perf_exclusions;
         Vec::new()
@@ -168,16 +172,16 @@ fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Support
 /// The encoder kernel [`encode_into`] uses, or `None` for the scalar encoder.
 #[inline]
 #[cfg_attr(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_endian = "little"),
     allow(clippy::unnecessary_wraps) // Non-aarch64 targets return `None` when no SIMD kernel is available.
 )]
 pub(crate) fn best() -> Option<Supported> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // NEON is part of the aarch64 base architecture, so no runtime dispatch is needed.
         Some(Supported(&crate::encode_neon::NEON))
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         static BEST: LazyLock<Option<Supported>> =
             LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
@@ -221,7 +225,12 @@ const fn max_input_for_spare(spare: usize, line_size: usize) -> usize {
 /// Returns the number of bytes written.
 ///
 /// SAFETY: `dst` must be writable for at least `max_encoded_len(src.len(), line_size)` bytes.
-unsafe fn encode_scalar_tail(line_size: usize, col: &mut usize, src: &[u8], dst: *mut u8) -> usize {
+unsafe fn encode_scalar_tail(
+    line_size: usize,
+    col: &mut usize,
+    src: &[u8],
+    dst: *mut u8,
+) -> usize {
     let mut p = dst;
     let mut i = 0;
     let mut c_col = *col;
