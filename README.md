@@ -66,7 +66,7 @@ simd-yenc picks the kernels at run time, on first use.
 
 ## Benchmarks
 
-Speed in MB/s (10<sup>6</sup> bytes per second) on one core. Each row runs rapidyenc and simd-yenc in the same process, one after the other, on the same generated data. rapidyenc is at commit [`d223ecc`](https://github.com/animetosho/rapidyenc/commit/d223ecc92aa20e95e86827f341a7019ba7b62ecb), built with its own CMake flags.
+Speed in MB/s (10<sup>6</sup> bytes per second) on one core. Each row runs rapidyenc and simd-yenc in the same process, one after the other, on the same generated data. rapidyenc is at commit [`d223ecc`](https://github.com/animetosho/rapidyenc/commit/d223ecc92aa20e95e86827f341a7019ba7b62ecb), built with its own CMake flags. Decode and encode speeds count the unencoded payload bytes. The first table for each CPU times `decode_incremental` and `crc32`.
 
 ### Apple M4 Pro (arm64, NEON)
 
@@ -108,7 +108,37 @@ Speed in MB/s (10<sup>6</sup> bytes per second) on one core. Each row runs rapid
 | CRC-32, 1 KiB chunks | 31,794 | 47,849 | **1.50×** |
 | CRC-32, 32-byte chunks | 2,228 | 4,821 | **2.16×** |
 
-On the same laptop with the Speculative Store Bypass Disable (SSBD) mitigation on, every decode row is between 1.02× and 1.74×.
+`decode`, which does not look for the end of the article. Dot-stuffed rows use `raw = true`:
+
+| `decode` workload | rapidyenc | simd-yenc | simd-yenc / rapidyenc |
+|---|---:|---:|---:|
+| Dot-stuffed, whole article | 15,184 | 22,764 | **1.50×** |
+| Dot-stuffed, 4 KiB chunks | 13,098 | 20,482 | **1.56×** |
+| Dot-stuffed, 1 KiB chunks | 9,483 | 15,200 | **1.60×** |
+| Dot-stuffed, 48-byte chunks | 1,519 | 1,535 | **1.01×** |
+| Dot-stuffed, no escapes | 33,115 | 31,892 | **0.96×** |
+| Dot-stuffed, every byte escaped | 11,759 | 12,097 | **1.03×** |
+| Dot-stuffed, twice the escape rate | 18,447 | 22,394 | **1.21×** |
+| Not dot-stuffed, whole article | 16,220 | 27,829 | **1.72×** |
+| Not dot-stuffed, 4 KiB chunks | 13,578 | 25,771 | **1.90×** |
+| Not dot-stuffed, 1 KiB chunks | 9,412 | 20,344 | **2.16×** |
+| Not dot-stuffed, 48-byte chunks | 1,307 | 1,583 | **1.21×** |
+| Not dot-stuffed, no escapes | 36,291 | 37,849 | **1.04×** |
+| Not dot-stuffed, every byte escaped | 12,113 | 14,851 | **1.23×** |
+| Not dot-stuffed, twice the escape rate | 19,670 | 26,902 | **1.37×** |
+
+`encode_into`, with 128-byte lines unless the row says otherwise:
+
+| `encode_into` workload | rapidyenc | simd-yenc | simd-yenc / rapidyenc |
+|---|---:|---:|---:|
+| Article, 128-byte lines | 8,830 | 13,089 | **1.48×** |
+| Article, 256-byte lines | 11,248 | 15,290 | **1.36×** |
+| 4 KiB articles, each one different | 7,793 | 12,414 | **1.59×** |
+| No escapes | 14,930 | 43,117 | **2.89×** |
+| Every byte escaped | 6,942 | 12,307 | **1.77×** |
+| Twice the escape rate | 6,065 | 13,065 | **2.15×** |
+
+On the same laptop with the Speculative Store Bypass Disable (SSBD) mitigation on, every `decode_incremental` row is between 1.02× and 1.74×, and every `decode` row is between 0.99× and 1.98×.
 
 ## Testing
 
