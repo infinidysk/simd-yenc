@@ -45,6 +45,21 @@ pub(crate) struct Kernel {
     /// SAFETY: `window` is readable for 64 bytes, `dst` is writable for `max(64 - skip, 16)`
     /// bytes, `skip` is below 64, and the CPU supports the kernel.
     pub(crate) tail: TailFn,
+    /// Decodes whole 64-byte blocks starting in the DATA state with `raw = false` (no
+    /// dot-unstuffing or end-marker checks; only unescaped `=`, CR and LF are removed).
+    /// Returns the input consumed (leaving fewer than `BLOCK` bytes unconsumed), the output
+    /// written, and whether the last consumed byte was an unescaped `=`.
+    ///
+    /// SAFETY: `src` is readable for `len` bytes, `dst` is writable for `len` bytes, and
+    /// the CPU supports the kernel.
+    pub(crate) plain_blocks: BlocksFn,
+    /// Decodes the last `64 - skip` bytes of a `raw = false` call starting in the DATA
+    /// state, from the 64-byte window that ends where the call ends. Returns the output
+    /// written and the escape carry, or `None` when scalar code must run.
+    ///
+    /// SAFETY: `window` is readable for 64 bytes, `dst` is writable for `max(64 - skip, 16)`
+    /// bytes, `skip` is below 64, and the CPU supports the kernel.
+    pub(crate) plain_tail: TailFn,
     /// Whether the routines read the compaction table. Without it they get a null pointer
     /// and the 512 KiB table is never built.
     pub(crate) table: bool,
@@ -90,8 +105,8 @@ impl Eq for Supported {}
 /// The kernels this CPU supports with their names. The first is the one that the crate
 /// uses; the others are in the order of their feature levels.
 #[cfg_attr(
-    target_arch = "aarch64",
-    allow(dead_code) // Called by parity tests on aarch64; `best` returns NEON directly.
+    all(target_arch = "aarch64", target_endian = "little"),
+    allow(dead_code) // Called by parity tests on little-endian aarch64; `best` returns NEON directly.
 )]
 pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     available_filtered(true)
@@ -105,7 +120,7 @@ pub(crate) fn available_all() -> Vec<(&'static str, Supported)> {
 }
 
 #[cfg_attr(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_endian = "little"),
     allow(dead_code) // Called by `available` (parity tests) and `available_all` (`fuzz` feature).
 )]
 fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Supported)> {
@@ -161,13 +176,16 @@ fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Support
             .map(|(name, _, kernel)| (name, Supported(kernel)))
             .collect()
     };
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let found = {
         let _ = apply_perf_exclusions;
-        // NEON is part of the aarch64 base architecture.
+        // NEON is part of the aarch64 base architecture (little-endian lane layout).
         vec![("neon", Supported(&crate::neon::NEON))]
     };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     let found = {
         let _ = apply_perf_exclusions;
         Vec::new()
@@ -175,19 +193,19 @@ fn available_filtered(apply_perf_exclusions: bool) -> Vec<(&'static str, Support
     found
 }
 
-/// The kernel `decode_incremental` uses, or `None` for the scalar decoder.
+/// The kernel `decode` and `decode_incremental` use, or `None` for the scalar decoder.
 #[inline]
 #[cfg_attr(
-    target_arch = "aarch64",
-    allow(clippy::unnecessary_wraps) // Non-aarch64 targets return `None` when no SIMD kernel is available.
+    all(target_arch = "aarch64", target_endian = "little"),
+    allow(clippy::unnecessary_wraps) // Non-NEON targets return `None` when no SIMD kernel is available.
 )]
 pub(crate) fn best() -> Option<Supported> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // NEON is part of the aarch64 base architecture, so no runtime dispatch is needed.
         Some(Supported(&crate::neon::NEON))
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         static BEST: LazyLock<Option<Supported>> =
             LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
@@ -228,7 +246,10 @@ pub(crate) const fn byte_popcounts(mask: u64) -> u64 {
 ///
 /// SAFETY: every candidate is inside the block and has two readable bytes before it. A
 /// candidate also has one readable byte after it, unless `last_in_call` is set.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[cold]
 #[inline(never)]
 pub(crate) unsafe fn stuffed_dots(
@@ -243,7 +264,10 @@ pub(crate) unsafe fn stuffed_dots(
 /// [`stuffed_dots`], with the first candidate that scalar code must decide as the error.
 ///
 /// SAFETY: as for [`stuffed_dots`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[inline]
 pub(crate) unsafe fn line_starts(
     block: *const u8,
@@ -285,6 +309,193 @@ fn exit_state(esc: bool, last: &[u8]) -> i32 {
         (false, [b'\r', b'\n', b'.']) => DOT,
         (false, _) => DATA,
     }
+}
+
+/// The `decode` state after a kernel run (no end-marker states).
+fn decode_exit_state(esc: bool, last: [u8; 2]) -> i32 {
+    match (esc, last) {
+        (true, _) => ESC,
+        (false, [b'\r', b'\n']) => LINE,
+        (false, [_, b'\r']) => CR,
+        (false, _) => DATA,
+    }
+}
+
+/// Decodes `raw = false` yEnc from `src` (at least `BLOCK` bytes) into `dst` (exactly
+/// `src.len()` bytes) using `kernel`.
+#[inline]
+fn decode_plain(
+    kernel: &'static Kernel,
+    src: &[u8],
+    dst: &mut [u8],
+    state: &mut DecoderState,
+    lut: Lut,
+) -> usize {
+    let mut used = 0usize;
+    let mut written = 0usize;
+    if matches!(state.0, ESC | LINE_EQ) {
+        dst[0] = src[0].wrapping_sub(106);
+        used = 1;
+        written = 1;
+    }
+    let rest = src.len() - used;
+    if rest >= BLOCK {
+        // SAFETY: `src[used..]` is readable for `rest` bytes, `dst[written..]` is writable
+        // for at least `rest` bytes (`dst.len() == src.len()` and `written <= used`), and
+        // `kernel` came from `available`.
+        let (consumed, more_out, esc) = unsafe {
+            (kernel.plain_blocks)(
+                src.as_ptr().add(used),
+                rest,
+                dst.as_mut_ptr().add(written),
+                lut,
+            )
+        };
+        used += consumed;
+        written += more_out;
+        if esc {
+            if used < src.len() {
+                dst[written] = src[used].wrapping_sub(106);
+                used += 1;
+                written += 1;
+            } else {
+                state.0 = ESC;
+                return written;
+            }
+        }
+    }
+    let rest = src.len() - used;
+    let spare = dst.len() - written;
+    if (MIN_TAIL..BLOCK).contains(&rest) && spare >= rest.max(16) {
+        // SAFETY: `src.len() >= BLOCK` so `window` is the last 64 bytes of `src`,
+        // `rest` is in `MIN_TAIL..BLOCK` so `skip` is in `1..64`, `spare >= rest.max(16)`,
+        // and `kernel` came from `available`.
+        let done = unsafe {
+            let window = src.as_ptr().add(src.len() - BLOCK);
+            (kernel.plain_tail)(window, BLOCK - rest, dst.as_mut_ptr().add(written), lut)
+        };
+        if let Some((more_out, esc)) = done {
+            written += more_out;
+            state.0 = if esc { ESC } else { DATA };
+            return written;
+        }
+    }
+    state.0 = DATA;
+    written + scalar::decode(false, &src[used..], &mut dst[written..], state)
+}
+
+/// Decodes yEnc from `src` into `dst` (which must be at least `src.len()` bytes) without
+/// stopping at end markers. Uses `kernel` when the input is at least one block; falls back
+/// to the SWAR scalar decoder otherwise.
+///
+/// Never writes past `dst[..src.len()]`.
+#[inline]
+pub(crate) fn decode(
+    kernel: Option<Supported>,
+    raw: bool,
+    src: &[u8],
+    dst: &mut [u8],
+    state: &mut DecoderState,
+) -> usize {
+    assert!(dst.len() >= src.len(), "yEnc decode buffer too small");
+    let dst = &mut dst[..src.len()];
+    if src.len() < BLOCK {
+        return scalar::decode(raw, src, dst, state);
+    }
+    let Some(Supported(kernel)) = kernel else {
+        return scalar::decode(raw, src, dst, state);
+    };
+    let lut = if kernel.table {
+        LUT.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    if !raw {
+        return decode_plain(kernel, src, dst, state, lut);
+    }
+    let mut phase = match state.0 {
+        ESC | LINE_EQ => ESC,
+        LINE | CR => state.0,
+        _ => DATA,
+    };
+    let mut used = 0usize;
+    let mut written = 0usize;
+    loop {
+        while used < src.len() && phase != DATA {
+            let byte = src[used];
+            used += 1;
+            phase = match (phase, byte) {
+                (ESC, _) => {
+                    dst[written] = byte.wrapping_sub(106);
+                    written += 1;
+                    if byte == b'\r' { CR } else { DATA }
+                }
+                (CR, b'\n') => LINE,
+                (LINE, b'.') | (_, b'\n') => DATA,
+                (_, b'=') => ESC,
+                (_, b'\r') => CR,
+                _ => {
+                    dst[written] = byte.wrapping_sub(42);
+                    written += 1;
+                    DATA
+                }
+            };
+        }
+        let rest = src.len() - used;
+        if rest < NEED {
+            let spare = dst.len() - written;
+            if rest >= MIN_TAIL && spare >= rest.max(16) {
+                // SAFETY: `window` is the last 64 bytes of `src`, `rest` is in
+                // `MIN_TAIL..=BLOCK` so `skip` is below 64, `spare >= rest.max(16)`, and
+                // `kernel` came from `available`.
+                let done = unsafe {
+                    let window = src.as_ptr().add(src.len() - BLOCK);
+                    (kernel.tail)(window, BLOCK - rest, dst.as_mut_ptr().add(written), lut)
+                };
+                if let Some((more_out, esc)) = done {
+                    written += more_out;
+                    // `src.len() >= BLOCK >= 2`, so `last_chunk::<2>()` is always `Some`.
+                    let last = *src.last_chunk::<2>().expect("src.len() >= BLOCK >= 2");
+                    state.0 = decode_exit_state(esc, last);
+                    return written;
+                }
+            }
+            break;
+        }
+        // SAFETY: `src[used..]` is readable for `rest` bytes and `dst[written..]` is writable
+        // for at least `rest` bytes because `dst.len() == src.len()` and output never exceeds
+        // input. `kernel` came from `available`.
+        let (consumed, more_out, esc) = unsafe {
+            (kernel.blocks)(
+                src.as_ptr().add(used),
+                rest,
+                dst.as_mut_ptr().add(written),
+                lut,
+            )
+        };
+        written += more_out;
+        if consumed > 0 {
+            used += consumed;
+            phase = if let Some(&last) = src[..used].last_chunk::<2>() {
+                decode_exit_state(esc, last)
+            } else {
+                decode_exit_state(esc, [b'x', src[0]])
+            };
+        }
+        if src.len() - used >= NEED {
+            let mut sub_state = DecoderState(phase);
+            written += scalar::decode(
+                true,
+                &src[used..used + BLOCK],
+                &mut dst[written..],
+                &mut sub_state,
+            );
+            phase = sub_state.0;
+            used += BLOCK;
+        }
+    }
+    state.0 = phase;
+    written + scalar::decode(true, &src[used..], &mut dst[written..], state)
 }
 
 /// Decodes dot-stuffed yEnc from `src` into the spare capacity of `dst` with `kernel`, or

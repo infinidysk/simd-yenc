@@ -93,6 +93,24 @@ pub(crate) fn decode_incremental(
     (src.len(), DecodeEnd::None)
 }
 
+const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+const fn has_special_word(word: u64) -> u64 {
+    const fn has_zero(x: u64) -> u64 {
+        x.wrapping_sub(LO) & !x & HI
+    }
+    has_zero(word ^ (LO * b'=' as u64))
+        | has_zero(word ^ (LO * b'\r' as u64))
+        | has_zero(word ^ (LO * b'\n' as u64))
+}
+
+#[inline]
+const fn sub42_word(word: u64) -> u64 {
+    ((word | HI).wrapping_sub(LO * 42)) ^ (!word & HI)
+}
+
 /// Decodes `src` without looking for an end marker. `dst` must be at least as long as `src`.
 pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderState) -> usize {
     if src.is_empty() {
@@ -108,8 +126,69 @@ pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderS
         LINE | CR if raw => state.0,
         _ => DATA,
     };
-    let mut written = 0;
-    for &byte in src {
+    let mut i = 0usize;
+    let mut written = 0usize;
+    let n = src.len();
+    while i < n {
+        // ponytail: pathological short chunks (`< 64` B) or scalar-only targets with dense
+        // special bytes (e.g. repeated `\r\n` or `a=@`) re-enter this 8-byte SWAR probe
+        // frequently; step a few scalar bytes after short clean runs if that ever matters.
+        if phase == DATA && i + 8 <= n {
+            while i + 8 <= n {
+                let word = u64::from_le_bytes([
+                    src[i],
+                    src[i + 1],
+                    src[i + 2],
+                    src[i + 3],
+                    src[i + 4],
+                    src[i + 5],
+                    src[i + 6],
+                    src[i + 7],
+                ]);
+                let mask = has_special_word(word);
+                let dec = sub42_word(word).to_le_bytes();
+                dst[written..written + 8].copy_from_slice(&dec);
+                if mask == 0 {
+                    i += 8;
+                    written += 8;
+                    continue;
+                }
+                let run = (mask.trailing_zeros() / 8) as usize;
+                i += run;
+                written += run;
+                break;
+            }
+            if i >= n {
+                break;
+            }
+        }
+        let byte = src[i];
+        i += 1;
+        // Stay in a tight escape-run loop for consecutive `=x` pairs instead of
+        // re-entering the 8-byte SWAR check on every byte.
+        if phase == DATA && byte == b'=' {
+            if i < n {
+                loop {
+                    let esc = src[i];
+                    i += 1;
+                    dst[written] = esc.wrapping_sub(106);
+                    written += 1;
+                    if raw && esc == b'\r' {
+                        phase = CR;
+                        break;
+                    }
+                    if i + 1 < n && src[i] == b'=' {
+                        i += 1;
+                        continue;
+                    }
+                    phase = DATA;
+                    break;
+                }
+            } else {
+                phase = ESC;
+            }
+            continue;
+        }
         phase = match (phase, byte) {
             (ESC, _) => {
                 dst[written] = byte.wrapping_sub(106);

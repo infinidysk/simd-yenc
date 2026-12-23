@@ -868,29 +868,292 @@ fn plain_decode_ignores_chunk_address() {
     }
 }
 
+/// Pure byte-by-byte reference for [`crate::decode`] (no SWAR, no SIMD).
+fn reference_decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderState) -> usize {
+    use crate::scalar::{CR, DATA, ESC, LINE, LINE_EQ};
+    if src.is_empty() {
+        return 0;
+    }
+    let carried_cr_only = raw && state.0 == ESC && (src == b"\r" || src == b"\r\n");
+    let mut phase = match state.0 {
+        ESC | LINE_EQ => ESC,
+        LINE | CR if raw => state.0,
+        _ => DATA,
+    };
+    let mut written = 0usize;
+    for &byte in src {
+        phase = match (phase, byte) {
+            (ESC, _) => {
+                dst[written] = byte.wrapping_sub(106);
+                written += 1;
+                if raw && byte == b'\r' { CR } else { DATA }
+            }
+            (CR, b'\n') if raw => LINE,
+            (LINE, b'.') if raw => DATA,
+            (_, b'=') => ESC,
+            (_, b'\r') if raw => CR,
+            (_, b'\r' | b'\n') => DATA,
+            _ => {
+                dst[written] = byte.wrapping_sub(42);
+                written += 1;
+                DATA
+            }
+        };
+    }
+    state.0 = phase;
+    if carried_cr_only { 0 } else { written }
+}
+
 #[test]
 fn plain_decode_matches_rapidyenc() {
-    let mut rng = Rng(0x1966);
-    let mut digest = 0;
-    for raw in [false, true] {
-        for _ in 0..4000 {
-            let (len, one_in) = (rng.below(200), 1 + rng.below(8));
-            let wire = if rng.below(2) == 0 {
-                special_wire(&mut rng, len)
-            } else {
-                charset_wire(&mut rng, len, one_in)
-            };
-            let (first, second) = wire.split_at(rng.below(wire.len() + 1));
-            let mut state = DecoderState::default();
-            for chunk in [first, second] {
-                let mut out = vec![0; chunk.len()];
-                let written = crate::decode(raw, chunk, &mut out, &mut state);
-                fold(&mut digest, &out[..written]);
-                fold(&mut digest, &state.0.to_le_bytes());
+    let kernels = block::available()
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        let mut rng = Rng(0x1966);
+        let mut digest = 0;
+        for raw in [false, true] {
+            for _ in 0..4000 {
+                let (len, one_in) = (rng.below(200), 1 + rng.below(8));
+                let wire = if rng.below(2) == 0 {
+                    special_wire(&mut rng, len)
+                } else {
+                    charset_wire(&mut rng, len, one_in)
+                };
+                let (first, second) = wire.split_at(rng.below(wire.len() + 1));
+                let mut state = DecoderState::default();
+                let mut ref_state = DecoderState::default();
+                for chunk in [first, second] {
+                    let mut out = vec![0; chunk.len()];
+                    let mut ref_out = vec![0; chunk.len()];
+                    let written = block::decode(kernel, raw, chunk, &mut out, &mut state);
+                    let ref_written = reference_decode(raw, chunk, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..written], state),
+                        (&ref_out[..ref_written], ref_state),
+                        "{name} raw={raw} chunk len={}",
+                        chunk.len()
+                    );
+                    fold(&mut digest, &out[..written]);
+                    fold(&mut digest, &state.0.to_le_bytes());
+                }
             }
         }
+        assert_eq!(digest, DECODE_GOLDEN, "decode kernel {name}");
     }
-    assert_eq!(digest, DECODE_GOLDEN);
+}
+
+#[test]
+fn every_kernel_decode_matches_reference() {
+    use crate::scalar::{CR, DATA, DOT, DOT_CR, ESC, LINE, LINE_EQ};
+    const INIT_STATES: [i32; 7] = [LINE, ESC, CR, DATA, DOT, DOT_CR, LINE_EQ];
+
+    let mut rng = Rng(0x2026_DEC0);
+    let article = wire_body(&crate::encode(&Rng(1025).bytes(40_000), 128));
+    let dotted = wire_body(&encode_keeping_dots(&Rng(1025).bytes(20_000), 128));
+    let sparse_clean = vec![b'A'; 40_000];
+    let all_eq = vec![b'='; 4096];
+    let escaped_pairs = b"=@=\r=\n==".repeat(512);
+    let mixed_density = [
+        sparse_clean.as_slice(),
+        &article[..24_000],
+        &escaped_pairs,
+        &sparse_clean[..24_000],
+        &dotted[..8_000],
+    ]
+    .concat();
+
+    let kernels = block::available()
+        .into_iter()
+        .map(|(name, kernel)| (name, Some(kernel)));
+
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        for raw in [false, true] {
+            // 1. Exhaustive lengths 0..=300 on dense, special, and all-`=` inputs with every
+            //    initial DecoderState.
+            for &init in &INIT_STATES {
+                for len in 0..=300 {
+                    for wire in [&article[..len], &all_eq[..len], &escaped_pairs[..len]] {
+                        let mut out = vec![0xaa; len];
+                        let mut ref_out = vec![0xaa; len];
+                        let mut state = DecoderState(init);
+                        let mut ref_state = DecoderState(init);
+                        let n = block::decode(kernel, raw, wire, &mut out, &mut state);
+                        let rn = reference_decode(raw, wire, &mut ref_out, &mut ref_state);
+                        assert_eq!(
+                            (&out[..n], state),
+                            (&ref_out[..rn], ref_state),
+                            "{name} raw={raw} init={init} len={len}"
+                        );
+                    }
+                }
+            }
+
+            // 2. Every alignment offset 0..64 (covers every `take` in 1..=64 for AVX2/VBMI2),
+            //    plus representative offsets for the long mixed-density stream (keeps Intel SDE
+            //    runs fast while still crossing both adaptive window boundaries).
+            for offset in 0..64 {
+                for src in [
+                    &article[offset..offset + 513],
+                    &escaped_pairs[offset..offset + 513],
+                ] {
+                    let mut out = vec![0u8; src.len() + 32];
+                    let canary = 0x5au8;
+                    out[src.len()..].fill(canary);
+                    let mut ref_out = vec![0u8; src.len()];
+                    let mut state = DecoderState::default();
+                    let mut ref_state = DecoderState::default();
+                    let n = block::decode(kernel, raw, src, &mut out, &mut state);
+                    let rn = reference_decode(raw, src, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..n], state),
+                        (&ref_out[..rn], ref_state),
+                        "{name} raw={raw} offset={offset} len={}",
+                        src.len()
+                    );
+                    assert!(
+                        out[src.len()..].iter().all(|&b| b == canary),
+                        "{name} raw={raw} wrote past dst[..src.len()] at offset={offset}"
+                    );
+                }
+            }
+            for offset in [0, 1, 15, 16, 31, 32, 33, 63] {
+                // Start 4 KiB before the sparse->dense transition so the slice exercises
+                // both adaptive regimes across alignments.
+                let start = 36_000 + offset;
+                let src = &mixed_density[start..start + 20_000];
+                let mut out = vec![0u8; src.len()];
+                let mut ref_out = vec![0u8; src.len()];
+                let mut state = DecoderState::default();
+                let mut ref_state = DecoderState::default();
+                let n = block::decode(kernel, raw, src, &mut out, &mut state);
+                let rn = reference_decode(raw, src, &mut ref_out, &mut ref_state);
+                assert_eq!(
+                    (&out[..n], state),
+                    (&ref_out[..rn], ref_state),
+                    "{name} raw={raw} mixed offset={offset}"
+                );
+            }
+
+            // 2a. Clean input with a longer `dst` ensures SIMD tail stores never touch
+            //     `dst[src.len()..]` even when almost no bytes were removed before a
+            //     short 8..=15 byte tail.
+            for init in [LINE, ESC, DATA] {
+                for len in 64..=200 {
+                    let src = vec![b'A'; len];
+                    let mut out = vec![0x5au8; len + 32];
+                    let mut ref_out = vec![0u8; len];
+                    let mut state = DecoderState(init);
+                    let mut ref_state = DecoderState(init);
+                    let n = block::decode(kernel, raw, &src, &mut out, &mut state);
+                    let rn = reference_decode(raw, &src, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..n], state),
+                        (&ref_out[..rn], ref_state),
+                        "{name} raw={raw} clean canary init={init} len={len}"
+                    );
+                    assert!(
+                        out[len..].iter().all(|&b| b == 0x5a),
+                        "{name} raw={raw} wrote past dst[..src.len()] init={init} len={len}"
+                    );
+                }
+            }
+
+            // 2b. Tail window where `window[skip - 1] == b'='` (both `mask_eq == 0` and
+            //     `mask_eq != 0` in the live tail) so skipped `=` never escapes byte `skip`.
+            for tail_len in 8..=63 {
+                for has_eq in [false, true] {
+                    let mut wire = vec![b'='; 64];
+                    wire.resize(64 + tail_len, b'A');
+                    if has_eq {
+                        wire[64 + tail_len / 2] = b'=';
+                    }
+                    let mut out = vec![0u8; wire.len()];
+                    let mut ref_out = vec![0u8; wire.len()];
+                    let mut state = DecoderState::default();
+                    let mut ref_state = DecoderState::default();
+                    let n = block::decode(kernel, raw, &wire, &mut out, &mut state);
+                    let rn = reference_decode(raw, &wire, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..n], state),
+                        (&ref_out[..rn], ref_state),
+                        "{name} raw={raw} window[skip-1]=='=' tail_len={tail_len} has_eq={has_eq}"
+                    );
+                }
+            }
+
+            // 3. Long mixed sparse/dense stream crossing FIRST_WINDOW and WINDOW boundaries,
+            //    both whole and chunked at awkward sizes.
+            for chunk_size in [mixed_density.len(), 64, 65, 127, 128, 129, 4096, 20_000] {
+                let mut state = DecoderState::default();
+                let mut ref_state = DecoderState::default();
+                let mut pos = 0;
+                while pos < mixed_density.len() {
+                    let chunk = &mixed_density[pos..(pos + chunk_size).min(mixed_density.len())];
+                    let mut out = vec![0u8; chunk.len()];
+                    let mut ref_out = vec![0u8; chunk.len()];
+                    let n = block::decode(kernel, raw, chunk, &mut out, &mut state);
+                    let rn = reference_decode(raw, chunk, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..n], state),
+                        (&ref_out[..rn], ref_state),
+                        "{name} raw={raw} chunk_size={chunk_size} pos={pos}"
+                    );
+                    pos += chunk.len();
+                }
+            }
+
+            // 4. Random spliced hostile wire streams under random chunk splits.
+            for _ in 0..200 {
+                let wire = spliced(&mut rng, &dotted);
+                let mut state = DecoderState::default();
+                let mut ref_state = DecoderState::default();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    let step = 1 + rng.below(512);
+                    let chunk = &wire[pos..(pos + step).min(wire.len())];
+                    let mut out = vec![0u8; chunk.len()];
+                    let mut ref_out = vec![0u8; chunk.len()];
+                    let n = block::decode(kernel, raw, chunk, &mut out, &mut state);
+                    let rn = reference_decode(raw, chunk, &mut ref_out, &mut ref_state);
+                    assert_eq!(
+                        (&out[..n], state),
+                        (&ref_out[..rn], ref_state),
+                        "{name} raw={raw} spliced pos={pos} step={step}"
+                    );
+                    pos += chunk.len();
+                }
+            }
+        }
+
+        // 5. Explicit check for the documented `carried_cr_only` quirk: when `raw == true`,
+        //    `state == ESC`, and `src` is `b"\r"` or `b"\r\n"`, `dst[0]` receives the escaped
+        //    CR byte while `decode` returns `0` and updates `state`.
+        for (input, expect_state) in [(&b"\r"[..], CR), (&b"\r\n"[..], LINE)] {
+            let mut out = [0x55u8; 4];
+            let mut state = DecoderState(ESC);
+            let n = block::decode(kernel, true, input, &mut out, &mut state);
+            assert_eq!(n, 0, "{name} carried_cr_only raw=true len={}", input.len());
+            assert_eq!(out[0], b'\r'.wrapping_sub(106), "{name} dst[0]");
+            assert_eq!(state, DecoderState(expect_state), "{name} state");
+
+            // With `raw == false`, the byte is reported normally and `state` becomes `DATA`.
+            let mut out_plain = [0x55u8; 4];
+            let mut state_plain = DecoderState(ESC);
+            let n_plain = block::decode(kernel, false, input, &mut out_plain, &mut state_plain);
+            assert_eq!(n_plain, 1, "{name} raw=false ESC+{input:?}");
+            assert_eq!(out_plain[0], b'\r'.wrapping_sub(106));
+            assert_eq!(state_plain, DecoderState(DATA));
+
+            // With `LINE_EQ`, the quirk does not trigger even for `raw == true`.
+            let mut out_le = [0x55u8; 4];
+            let mut state_le = DecoderState(LINE_EQ);
+            let n_le = block::decode(kernel, true, input, &mut out_le, &mut state_le);
+            assert_eq!(n_le, 1, "{name} raw=true LINE_EQ+{input:?}");
+            assert_eq!(out_le[0], b'\r'.wrapping_sub(106));
+            assert_eq!(state_le, DecoderState(expect_state));
+        }
+    }
 }
 
 #[test]

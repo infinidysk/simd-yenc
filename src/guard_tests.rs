@@ -309,7 +309,15 @@ fn decode_kernels_respect_guard_pages() {
     let encoded = crate::encode(&raw_payload, 128);
     let all_esc = crate::encode(&vec![0u8.wrapping_sub(42); 2048], 128);
     let with_dots = [b"x\r\n..".repeat(256), b"\r\n=yend\r\n".to_vec()].concat();
-    let max_len = encoded.len().max(all_esc.len()).max(with_dots.len());
+    // Long escape-free prefix (> FIRST_WINDOW = 4096 B) so adaptive loops enter their sparse
+    // paths (`plain_sparse_avx2`, `plain_sparse_vbmi2`, NEON `plain_blocks_sparse`) under
+    // hardware `PROT_NONE` guard pages, followed by a short dense tail.
+    let sparse_clean = [vec![b'A'; 8192], encoded[..256].to_vec()].concat();
+    let max_len = encoded
+        .len()
+        .max(all_esc.len())
+        .max(with_dots.len())
+        .max(sparse_clean.len());
 
     let mut src_guard = GuardedRegion::new(max_len + 64);
     let mut dst_guard = GuardedRegion::new(max_len + 64);
@@ -319,17 +327,24 @@ fn decode_kernels_respect_guard_pages() {
         let k = supported.kernel();
         let k_lut = if k.table { lut } else { ptr::null() };
 
-        // Sweep `blocks` across lengths `65..=320` and larger sizes with `src`/`dst` flush-right.
-        for wire in [&encoded, &all_esc, &with_dots] {
-            for len in (block::NEED..=320).chain([512, 1024, 2048, wire.len()]) {
+        // Sweep `blocks` and `plain_blocks` with `src`/`dst` flush-right.
+        for wire in [&encoded, &all_esc, &with_dots, &sparse_clean] {
+            for len in (block::BLOCK..=320).chain([512, 1024, 2048, wire.len()]) {
                 let slice = &wire[..len.min(wire.len())];
                 let s = src_guard.place_at_end(slice);
                 let d = dst_guard.mut_at_end(slice.len());
+                if slice.len() >= block::NEED {
+                    // SAFETY: `s` is readable for `s.len()` and `d` is writable for `s.len()`.
+                    let (consumed, written, _) =
+                        unsafe { (k.blocks)(s.as_ptr(), s.len(), d.as_mut_ptr(), k_lut) };
+                    assert!(consumed <= s.len(), "{name} blocks over-consumed");
+                    assert!(written <= d.len(), "{name} blocks over-wrote");
+                }
                 // SAFETY: `s` is readable for `s.len()` and `d` is writable for `s.len()`.
                 let (consumed, written, _) =
-                    unsafe { (k.blocks)(s.as_ptr(), s.len(), d.as_mut_ptr(), k_lut) };
-                assert!(consumed <= s.len(), "{name} blocks over-consumed");
-                assert!(written <= d.len(), "{name} blocks over-wrote");
+                    unsafe { (k.plain_blocks)(s.as_ptr(), s.len(), d.as_mut_ptr(), k_lut) };
+                assert!(consumed <= s.len(), "{name} plain_blocks over-consumed");
+                assert!(written <= d.len(), "{name} plain_blocks over-wrote");
             }
         }
 
@@ -343,10 +358,18 @@ fn decode_kernels_respect_guard_pages() {
                 unsafe { (k.blocks)(s.as_ptr(), s.len(), d.as_mut_ptr(), k_lut) };
             assert!(consumed <= s.len(), "{name} blocks head over-consumed");
             assert!(written <= d.len(), "{name} blocks head over-wrote");
+            // SAFETY: `s` and `d` have `slice.len()` valid bytes.
+            let (consumed, written, _) =
+                unsafe { (k.plain_blocks)(s.as_ptr(), s.len(), d.as_mut_ptr(), k_lut) };
+            assert!(
+                consumed <= s.len(),
+                "{name} plain_blocks head over-consumed"
+            );
+            assert!(written <= d.len(), "{name} plain_blocks head over-wrote");
         }
 
-        // Sweep `tail` for every `skip` in `0..64` with 64-byte `window` flush-left & flush-right
-        // and `dst` flush-right at exact `rest.max(16)`.
+        // Sweep `tail` and `plain_tail` for every `skip` in `0..64` with 64-byte `window`
+        // flush-left & flush-right and `dst` flush-right at exact `rest.max(16)`.
         for wire in [&encoded, &all_esc, &with_dots] {
             let window = &wire[..block::BLOCK];
             for skip in 0..block::BLOCK {
@@ -359,6 +382,15 @@ fn decode_kernels_respect_guard_pages() {
                 if let Some((written, _)) = res {
                     assert!(written <= rest, "{name} tail over-wrote at skip={skip}");
                 }
+                // SAFETY: `s_end` is 64 bytes, `d_end` is `rest.max(16)` bytes, `skip < 64`.
+                let res =
+                    unsafe { (k.plain_tail)(s_end.as_ptr(), skip, d_end.as_mut_ptr(), k_lut) };
+                if let Some((written, _)) = res {
+                    assert!(
+                        written <= rest,
+                        "{name} plain_tail over-wrote at skip={skip}"
+                    );
+                }
                 let s_start = src_guard.place_at_start(0, window);
                 let d_start = dst_guard.mut_at_start(0, dst_len);
                 // SAFETY: `s_start` is 64 bytes, `d_start` is `rest.max(16)` bytes, `skip < 64`.
@@ -367,6 +399,58 @@ fn decode_kernels_respect_guard_pages() {
                     assert!(
                         written <= rest,
                         "{name} tail start over-wrote at skip={skip}"
+                    );
+                }
+                // SAFETY: `s_start` is 64 bytes, `d_start` is `rest.max(16)` bytes, `skip < 64`.
+                let res =
+                    unsafe { (k.plain_tail)(s_start.as_ptr(), skip, d_start.as_mut_ptr(), k_lut) };
+                if let Some((written, _)) = res {
+                    assert!(
+                        written <= rest,
+                        "{name} plain_tail start over-wrote at skip={skip}"
+                    );
+                }
+            }
+        }
+
+        // Sweep full `block::decode` for both `raw = false` and `raw = true` flush-right and
+        // flush-left across lengths `0..=320`, sparse windows, head offsets `0..64`, and both
+        // `LINE` and carried `ESC` initial states (covering `len == 64`, `used = 1`, `skip = 1`).
+        for raw in [false, true] {
+            for wire in [&encoded, &all_esc, &with_dots, &sparse_clean] {
+                for len in (0..=320).chain([512, 1024, wire.len()]) {
+                    let slice = &wire[..len.min(wire.len())];
+                    let s = src_guard.place_at_end(slice);
+                    let d = dst_guard.mut_at_end(slice.len());
+                    let mut state = crate::DecoderState::default();
+                    let written = block::decode(Some(supported), raw, s, d, &mut state);
+                    assert!(
+                        written <= d.len(),
+                        "{name} decode(raw={raw}) over-wrote len={len}"
+                    );
+                }
+                for len in [64, 65, 128, 129, 513, wire.len()] {
+                    let slice = &wire[..len.min(wire.len())];
+                    let s = src_guard.place_at_end(slice);
+                    let d = dst_guard.mut_at_end(slice.len());
+                    let mut state = crate::DecoderState(scalar::ESC);
+                    let written = block::decode(Some(supported), raw, s, d, &mut state);
+                    assert!(
+                        written <= d.len(),
+                        "{name} decode(raw={raw}, ESC) over-wrote len={len}"
+                    );
+                }
+            }
+            for init in [scalar::LINE, scalar::ESC] {
+                for offset in 0..64 {
+                    let slice = &all_esc[..513];
+                    let s = src_guard.place_at_start(offset, slice);
+                    let d = dst_guard.mut_at_start(offset, slice.len());
+                    let mut state = crate::DecoderState(init);
+                    let written = block::decode(Some(supported), raw, s, d, &mut state);
+                    assert!(
+                        written <= d.len(),
+                        "{name} decode(raw={raw}, init={init}) head over-wrote offset={offset}"
                     );
                 }
             }
