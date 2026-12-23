@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1](https://github.com/infinidysk/simd-yenc/compare/v0.2.0...v0.2.1) (2026-12-23)
+
+
+### Performance Improvements
+
+* **yenc:** accelerate decode() with SIMD kernels and SWAR fallback ([aa118df](https://github.com/infinidysk/simd-yenc/commit/aa118dfbca00e57677d4b2f04110055d2d455bbb))
+* **yenc:** accelerate decode() with SIMD kernels and SWAR fallback ([0413bcc](https://github.com/infinidysk/simd-yenc/commit/0413bcc81412f30b8c90be5fa2c12d19b4b92ef7))
+* **yenc:** replace AVX2 and NEON encoders with L1 expand-and-fold pipeline ([504ad13](https://github.com/infinidysk/simd-yenc/commit/504ad13e28fb500a6ac33e52069fb7c89e82b2c3))
+* **yenc:** speed up AVX2 and NEON encoding by 1.3–4× and drop 2 MiB table ([a6dfcee](https://github.com/infinidysk/simd-yenc/commit/a6dfceebe189a8980ffb4769546b981b09854870))
+
 ## [0.2.0](https://github.com/infinidysk/simd-yenc/compare/v0.1.0...v0.2.0) (2026-12-07)
 
 
