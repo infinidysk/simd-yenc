@@ -12,7 +12,7 @@ simd-yenc is a Rust port of the algorithm of [rapidyenc](https://github.com/anim
 
 ```toml
 [dependencies]
-simd-yenc = "0.1"
+simd-yenc = "0.2"
 ```
 
 ```rust
@@ -31,6 +31,19 @@ fn decode_article(payload: &[u8]) -> (Vec<u8>, u32) {
 ```
 
 `decode_incremental` also works on chunks as they arrive from the socket: keep the `DecoderState` between calls and reserve space in the output `Vec` first.
+
+### Building for size
+
+Cargo's default release profile already uses `opt-level = 3`. If you use `opt-level = "s"` or `"z"` to reduce binary size, encoding and decoding can slow down.
+
+To keep simd-yenc at level 3, add this [package override](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides) to the `Cargo.toml` at the root of your workspace.
+
+```toml
+[profile.release.package.simd-yenc]
+opt-level = 3
+```
+
+The override can make the binary larger. Compare throughput and binary size with and without it.
 
 ## API
 
